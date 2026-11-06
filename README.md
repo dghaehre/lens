@@ -178,7 +178,7 @@ Annotated lines display a `▍` gutter indicator. Use `I` to view, edit, delete,
 - `tab`: Toggle sidebar
 - `space`: Mark file as viewed
 - `e`: Open file in editor
-- `y`: Copy selection (or filename)
+- `y`: Copy selection, or the focused hunk with `filename:line` and three lines of diff context (filename only when there is no text hunk)
 - `i`: Annotate selection / hunk / file
 - `I`: View all annotations
 - `ctrl+h/l`: Previous/next commit (stacked mode)

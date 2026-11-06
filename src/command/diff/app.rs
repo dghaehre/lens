@@ -3365,11 +3365,17 @@ fn run_app_internal(
                                     }
                                     state.clear_selection();
                                 } else {
-                                    // Otherwise copy filename
+                                    state.ensure_cache();
+                                    let row = state
+                                        .focused_hunk
+                                        .and_then(|index| state.hunks_ref().get(index))
+                                        .and_then(|&index| state.side_by_side_ref().get(index));
+                                    let text = super::clipboard::hunk_reference(
+                                        &state.file_diffs[state.current_file],
+                                        row,
+                                    );
                                     if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                        let _ = clipboard.set_text(
-                                            &state.file_diffs[state.current_file].filename,
-                                        );
+                                        let _ = clipboard.set_text(text);
                                     }
                                 }
                             }
@@ -3523,7 +3529,7 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "y",
-                                                description: "Copy current filename",
+                                                description: "Copy filename, line and hunk",
                                             },
                                             KeyBind {
                                                 key: "e",
@@ -3640,7 +3646,7 @@ fn run_app_internal(
                                         bindings: vec![
                                             KeyBind {
                                                 key: "y",
-                                                description: "Copy selection (or filename)",
+                                                description: "Copy selection (or file, line and hunk)",
                                             },
                                             KeyBind {
                                                 key: "space",
