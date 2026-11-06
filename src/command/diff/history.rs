@@ -203,6 +203,15 @@ pub fn render_junctions(frame: &mut Frame, width: u16, stacked: bool, visible: b
     }
 }
 
+fn review_background() -> Color {
+    // Neutral gray like jjui's blended selection, brighter than diff context
+    // without replacing the graph and description foreground colors.
+    match theme::get().mode {
+        theme::ThemeMode::Dark => Color::Rgb(80, 81, 84),
+        theme::ThemeMode::Light => Color::Rgb(220, 220, 220),
+    }
+}
+
 pub fn render_history(frame: &mut Frame, area: Rect, history: &History) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -328,7 +337,11 @@ pub fn render_history(frame: &mut Frame, area: Rect, history: &History) {
         let selected = (selected_line..selected_line + 2).contains(&(offset + row));
         // A paragraph per row fills the entire available width, including
         // trailing space, while preserving the picker's individual colors.
-        let bg = if selected { t.diff.context_bg } else { t.ui.bg };
+        let bg = if selected {
+            review_background()
+        } else {
+            t.ui.bg
+        };
         frame.render_widget(
             Paragraph::new(line).style(Style::default().bg(bg)),
             Rect {
@@ -465,12 +478,12 @@ mod tests {
             for x in 1..40 {
                 assert_eq!(
                     buffer[(x, y)].bg,
-                    t.diff.context_bg,
+                    review_background(),
                     "background at {x},{y}"
                 );
             }
         }
-        assert_ne!(t.diff.context_bg, t.ui.selection_bg);
+        assert_ne!(review_background(), t.ui.selection_bg);
         assert_eq!(buffer[(1, 1)].fg, t.ui.status_added);
         assert_eq!(buffer[(3, 1)].fg, Color::Magenta);
         assert_eq!(buffer[(4, 1)].fg, t.ui.text_muted);
