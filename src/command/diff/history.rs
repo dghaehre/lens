@@ -290,7 +290,7 @@ pub fn render_history(frame: &mut Frame, area: Rect, history: &History) {
             .map(|lane| if lane.is_some() { "│ " } else { "  " })
             .collect();
         let description = if rev.summary.is_empty() {
-            "(no description)"
+            "(no description set)"
         } else {
             &rev.summary
         };
@@ -302,7 +302,9 @@ pub fn render_history(frame: &mut Frame, area: Rect, history: &History) {
             ),
             Span::styled(
                 description.to_string(),
-                Style::default().fg(if rev.summary.is_empty() {
+                Style::default().fg(if rev.summary.is_empty() && !rev.is_empty {
+                    Color::Yellow
+                } else if rev.summary.is_empty() {
                     t.ui.status_added
                 } else {
                     t.ui.text_primary

@@ -1051,7 +1051,9 @@ fn build_revset_items(revisions: Vec<RevisionSummary>) -> Vec<RevsetPickerItem> 
             ),
             Span::styled(
                 summary.clone(),
-                Style::default().fg(if rev.summary.is_empty() {
+                Style::default().fg(if rev.summary.is_empty() && !rev.is_empty {
+                    Color::Yellow
+                } else if rev.summary.is_empty() {
                     t.ui.status_added
                 } else {
                     t.ui.text_primary
