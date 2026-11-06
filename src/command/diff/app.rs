@@ -19,6 +19,7 @@ use super::annotation::{AnnotationEditor, AnnotationEditorResult};
 use super::annotation_store::{AnnotationStore, InMemoryStore, ReviewContext, SqliteStore};
 use super::coordinates::{extract_selected_text, PanelLayout};
 use super::highlight;
+use super::history::{revision_graph_row, History};
 use super::loader::{get_current_branch, load_file_diffs, load_single_commit_diffs};
 use super::pr_comment_editor::{PrCommentEditor, PrCommentEditorResult, PrCommentIntent};
 use super::render::{
@@ -133,11 +134,25 @@ fn review_context_for_range(
 
 /// Adjust sidebar scroll to ensure the selected item is visible.
 fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize) {
+    let visible_height = visible_height.max(1);
     if state.sidebar_selected >= state.sidebar_scroll + visible_height {
         state.sidebar_scroll = state.sidebar_selected.saturating_sub(visible_height) + 1;
     } else if state.sidebar_selected < state.sidebar_scroll {
         state.sidebar_scroll = state.sidebar_selected;
     }
+}
+
+fn file_sidebar_height(state: &AppState, terminal_height: u16) -> usize {
+    let content = Rect::new(
+        0,
+        u16::from(state.stacked_mode),
+        0,
+        terminal_height.saturating_sub(1 + u16::from(state.stacked_mode)),
+    );
+    super::history::split_sidebar(content, state.history.is_some() && state.show_history)
+        .0
+        .height
+        .saturating_sub(2) as usize
 }
 
 /// Compute the largest horizontal scroll offset that still keeps content
@@ -1053,93 +1068,6 @@ fn build_revset_items(revisions: Vec<RevisionSummary>) -> Vec<RevsetPickerItem> 
     items
 }
 
-/// Keep columns stable until their pending parent is visited. Multiple columns
-/// targeting the same ancestor join on that ancestor's row.
-fn revision_graph_row(
-    lanes: &mut Vec<Option<String>>,
-    id: &str,
-    parents: &[String],
-    working_copy: bool,
-) -> String {
-    let column = lanes
-        .iter()
-        .position(|lane| lane.as_deref() == Some(id))
-        .unwrap_or_else(|| {
-            let column = lanes
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or(lanes.len());
-            if column == lanes.len() {
-                lanes.push(None);
-            }
-            lanes[column] = Some(id.to_string());
-            column
-        });
-    let mut joined = vec![column];
-    for (index, lane) in lanes.iter_mut().enumerate() {
-        if lane.as_deref() == Some(id) {
-            if index != column {
-                joined.push(index);
-            }
-            *lane = None;
-        }
-    }
-    for (index, parent) in parents.iter().enumerate() {
-        // The first parent continues vertically. Other parents branch into
-        // separate columns, joining existing ancestry when it is visited.
-        let target = if index == 0 {
-            column
-        } else {
-            lanes
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or(lanes.len())
-        };
-        if target == lanes.len() {
-            lanes.push(None);
-        }
-        lanes[target] = Some(parent.clone());
-        joined.push(target);
-    }
-    let left = *joined.iter().min().unwrap();
-    let right = *joined.iter().max().unwrap();
-    let mut graph = String::new();
-    for (index, lane) in lanes.iter().enumerate() {
-        graph.push(if index == column {
-            if working_copy {
-                '@'
-            } else {
-                '○'
-            }
-        } else if joined.contains(&index) {
-            if lane.is_some() {
-                '┬'
-            } else {
-                '┘'
-            }
-        } else if index >= left && index <= right {
-            if lane.is_some() {
-                '┼'
-            } else {
-                '─'
-            }
-        } else if lane.is_some() {
-            '│'
-        } else {
-            ' '
-        });
-        graph.push(if index >= left && index < right {
-            '─'
-        } else {
-            ' '
-        });
-    }
-    while lanes.last() == Some(&None) {
-        lanes.pop();
-    }
-    graph
-}
-
 #[cfg(test)]
 mod refresh_tests {
     use super::*;
@@ -1407,6 +1335,7 @@ fn run_app_internal(
         });
     }
 
+    let mut last_sidebar_height = None;
     'main: loop {
         if state.needs_reload {
             let file_diffs = if let Some(commit) = state.current_commit() {
@@ -1425,9 +1354,34 @@ fn run_app_internal(
             state.reload(file_diffs, changed_files.as_ref());
         }
 
+        if state.history_dirty && backend.kind() == VcsKind::Jj {
+            state.history = Some(History::load(
+                backend,
+                state
+                    .current_commit()
+                    .map(|commit| commit.commit_id.as_str()),
+                state.diff_reference.as_deref(),
+            ));
+            state.history_dirty = false;
+        }
+        let sidebar_height = file_sidebar_height(&state, terminal.size()?.height);
+        if last_sidebar_height != Some(sidebar_height) {
+            ensure_sidebar_visible(&mut state, sidebar_height);
+            last_sidebar_height = Some(sidebar_height);
+        }
+
         if state.file_diffs.is_empty() {
             terminal.draw(|frame| {
-                render_empty_state(frame, options.watch, &state.ref_input);
+                render_empty_state(frame, options.watch, &state);
+                if state.show_sidebar && state.history.is_some() {
+                    super::history::render_junctions(
+                        frame,
+                        super::types::sidebar_width(&state.sidebar_items, frame.area().width),
+                        state.stacked_mode,
+                        state.show_history,
+                    );
+                }
+
                 if let Some(ref mut modal) = active_modal {
                     modal.render(frame);
                 }
@@ -1525,7 +1479,16 @@ fn run_app_internal(
                         None
                     },
                     loading_message_owned.as_deref(),
+                    state.history.as_ref().filter(|_| state.show_history),
                 );
+                if state.show_sidebar && state.history.is_some() {
+                    super::history::render_junctions(
+                        frame,
+                        super::types::sidebar_width(&state.sidebar_items, frame.area().width),
+                        state.stacked_mode,
+                        state.show_history,
+                    );
+                }
                 row_offset.set(offset);
                 total_ann_height.set(total_ann);
                 *overlay_heights_cell.borrow_mut() = heights;
@@ -2013,7 +1976,7 @@ fn run_app_internal(
                                     {
                                         state.sidebar_selected = idx;
                                         let visible_height =
-                                            terminal.size()?.height.saturating_sub(5) as usize;
+                                            file_sidebar_height(&state, terminal.size()?.height);
                                         ensure_sidebar_visible(&mut state, visible_height);
                                     }
                                     active_modal = None;
@@ -2248,6 +2211,22 @@ fn run_app_internal(
                         0u16
                     };
 
+                    let content_area = Rect::new(
+                        0,
+                        header_height,
+                        sidebar_width,
+                        term_size
+                            .height
+                            .saturating_sub(header_height + footer_height),
+                    );
+                    let (files_area, history_area) = super::history::split_sidebar(
+                        content_area,
+                        state.history.is_some() && state.show_history,
+                    );
+                    if history_area.contains(Position::new(mouse.column, mouse.row)) {
+                        continue;
+                    }
+
                     // For new/deleted files the renderer uses a single full-width panel,
                     // so override diff_fullscreen so PanelLayout matches.
                     let effective_fullscreen = if !state.file_diffs.is_empty() {
@@ -2287,7 +2266,7 @@ fn run_app_internal(
                             } else if state.show_sidebar
                                 && mouse.column < sidebar_width
                                 && mouse.row >= header_height
-                                && mouse.row < term_size.height.saturating_sub(footer_height)
+                                && mouse.row < files_area.bottom()
                             {
                                 state.clear_selection(); // Clear selection when clicking sidebar
                                 let clicked_row = (mouse.row.saturating_sub(header_height + 1))
@@ -2306,7 +2285,7 @@ fn run_app_internal(
                                                 state.focused_panel = FocusedPanel::Sidebar;
                                                 state.toggle_directory(&path);
                                                 let visible_height =
-                                                    term_size.height.saturating_sub(5) as usize;
+                                                    file_sidebar_height(&state, term_size.height);
                                                 if state.sidebar_selected < state.sidebar_scroll {
                                                     state.sidebar_scroll = state.sidebar_selected;
                                                 } else if state.sidebar_selected
@@ -2646,7 +2625,7 @@ fn run_app_internal(
                                         state.sidebar_selected = next;
                                         state.select_file(file_index);
                                         let visible_height =
-                                            terminal.size()?.height.saturating_sub(5) as usize;
+                                            file_sidebar_height(&state, terminal.size()?.height);
                                         ensure_sidebar_visible(&mut state, visible_height);
                                         break;
                                     }
@@ -2852,7 +2831,7 @@ fn run_app_internal(
                                     state.sidebar_selected += 1;
                                 }
                                 let visible_height =
-                                    terminal.size()?.height.saturating_sub(5) as usize;
+                                    file_sidebar_height(&state, terminal.size()?.height);
                                 ensure_sidebar_visible(&mut state, visible_height);
                             } else {
                                 state.scroll_down_one_row(max_scroll as u16);
@@ -2901,8 +2880,10 @@ fn run_app_internal(
                                         }
                                         SidebarItem::Directory { path, .. } => {
                                             state.toggle_directory(&path);
-                                            let visible_height =
-                                                terminal.size()?.height.saturating_sub(5) as usize;
+                                            let visible_height = file_sidebar_height(
+                                                &state,
+                                                terminal.size()?.height,
+                                            );
                                             if state.sidebar_selected < state.sidebar_scroll {
                                                 state.sidebar_scroll = state.sidebar_selected;
                                             } else if state.sidebar_selected
@@ -3023,7 +3004,7 @@ fn run_app_internal(
                                         state.sidebar_selected = idx;
                                         state.select_file(file_idx);
                                         let visible_height =
-                                            terminal.size()?.height.saturating_sub(5) as usize;
+                                            file_sidebar_height(&state, terminal.size()?.height);
                                         ensure_sidebar_visible(&mut state, visible_height);
                                     }
                                 }
@@ -3324,6 +3305,9 @@ fn run_app_internal(
                                 active_modal = Some(Modal::info("Refresh failed", error));
                             }
                         }
+                        KeyCode::Char('H') if state.history.is_some() => {
+                            state.show_history = !state.show_history;
+                        }
                         KeyCode::Char('b') => {
                             // jj gets a picker: change ids aren't memorable, so
                             // typing one blind is hopeless. Git keeps the prompt.
@@ -3499,6 +3483,10 @@ fn run_app_internal(
                                             KeyBind {
                                                 key: "tab",
                                                 description: "Toggle sidebar",
+                                            },
+                                            KeyBind {
+                                                key: "H",
+                                                description: "Toggle jj history",
                                             },
                                             KeyBind {
                                                 key: "1 / 2",

@@ -104,6 +104,14 @@ or use `--no-watch` to disable automatic refresh. The selected change stays sele
 the picker also reflects the refreshed history. Historical review still reads
 commit contents, so unrelated working-copy edits are not included.
 
+In jj repositories, a read-only history graph sits below the file explorer.
+It highlights the change being reviewed; `@` independently marks the working
+copy. Range reviews label the base and tip, with `+` marking other included
+changes. The panel follows review navigation and refreshes, including changes
+outside the picker's recent list. Press `H` to hide or show it. Small terminals
+automatically give the space back to files. Use `b` to choose another revision;
+clicking or scrolling over the history does not change the review.
+
 #### Stacked Diff Mode
 
 Review the commits between a base ref and `HEAD` one at a time with `--stacked`:

@@ -10,6 +10,7 @@ use notify_debouncer_mini::{new_debouncer, DebouncedEventKind};
 /// Source-file changes and annotation-DB changes are kept separate so the
 /// main loop can refresh annotations without re-running the (more expensive)
 /// git diff load.
+#[derive(Debug)]
 pub enum WatchEvent {
     /// Source files changed under the working directory.
     Files { changed_files: HashSet<String> },
@@ -48,6 +49,9 @@ fn setup_watcher_in(
         .unwrap_or_else(|_| vcs_state_dir.to_path_buf());
     let jj_heads = vcs_state_dir.join("repo/op_heads/heads");
     let jj_heads_watch = jj_heads.clone();
+    let colocated_git_dir = (vcs_state_dir.file_name().is_some_and(|name| name == ".jj"))
+        .then(|| vcs_state_dir.parent().map(|root| root.join(".git")))
+        .flatten();
 
     let mut debouncer = new_debouncer(
         Duration::from_millis(500),
@@ -82,7 +86,11 @@ fn setup_watcher_in(
                     // and cause an endless watch/reload loop. The same rule
                     // also keeps ordinary Git metadata changes out of the
                     // source-file reload path. lens.db was handled above.
-                    if event.path.starts_with(&vcs_state_dir) {
+                    if event.path.starts_with(&vcs_state_dir)
+                        || colocated_git_dir
+                            .as_ref()
+                            .is_some_and(|git| event.path.starts_with(git))
+                    {
                         continue;
                     }
 
@@ -226,7 +234,11 @@ mod tests {
         // Consuming the operation event may refresh again, but a no-op
         // snapshot must not publish another operation and loop forever.
         backend.refresh().unwrap();
-        assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
+        let next = rx.recv_timeout(Duration::from_secs(2));
+        assert!(
+            next.is_err(),
+            "unexpected event after a no-op snapshot: {next:?}"
+        );
         // Description-only rewrites have no source-file event.
         jj(&["describe", "-m", "external rewrite"]);
         wait_for(true);

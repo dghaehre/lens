@@ -673,16 +673,67 @@ impl DiffLineStyle {
     }
 }
 
-pub fn render_empty_state(frame: &mut Frame, watching: bool, ref_input: &RefInputState) {
+pub fn render_empty_state(
+    frame: &mut Frame,
+    watching: bool,
+    state: &super::super::state::AppState,
+) {
+    let ref_input = &state.ref_input;
     let area = frame.area();
+    let mut body = Rect {
+        y: area.y + u16::from(state.stacked_mode),
+        height: area
+            .height
+            .saturating_sub(1 + u16::from(state.stacked_mode)),
+        ..area
+    };
+    if state.stacked_mode && area.height > 0 {
+        render_stacked_header(
+            frame,
+            Rect { height: 1, ..area },
+            state.current_commit(),
+            state.current_commit_index,
+            state.stacked_commits.len(),
+        );
+    }
+    if state.show_sidebar && state.history.is_some() {
+        let width = super::super::types::sidebar_width(&state.sidebar_items, area.width);
+        let sidebar = Rect { width, ..body };
+        let history = state.history.as_ref().filter(|_| state.show_history);
+        let (files, log) = super::super::history::split_sidebar(sidebar, history.is_some());
+        render_sidebar(
+            frame,
+            files,
+            &[],
+            &[],
+            &state.collapsed_dirs,
+            0,
+            0,
+            0,
+            0,
+            &state.viewed_files,
+            false,
+            0,
+            0,
+            0,
+        );
+        if let Some(history) = history {
+            super::super::history::render_history(frame, log, history);
+        }
+        body.x += width;
+        body.width = body.width.saturating_sub(width);
+    }
     let (msg_area, footer_area) = if ref_input.active {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(0), Constraint::Length(1)])
-            .split(area);
-        (chunks[0], Some(chunks[1]))
+        (
+            body,
+            Some(Rect {
+                y: area.bottom().saturating_sub(1),
+                height: area.height.min(1),
+                ..area
+            }),
+        )
     } else {
-        (area, None)
+        (body, None)
     };
 
     let watch_hint = if watching {
@@ -691,7 +742,7 @@ pub fn render_empty_state(frame: &mut Frame, watching: bool, ref_input: &RefInpu
         ""
     };
     let msg = Paragraph::new(format!("No changes detected.{}", watch_hint))
-        .block(Block::default().title(" Git Review ").borders(Borders::ALL));
+        .block(Block::default().title(" Review ").borders(Borders::ALL));
     frame.render_widget(msg, msg_area);
 
     if let Some(footer_area) = footer_area {
@@ -1474,6 +1525,7 @@ pub fn render_diff(
     annotation_source_error: Option<&str>,
     selected_annotation_id: Option<&AnnotationId>,
     loading_message: Option<&str>,
+    history: Option<&super::super::history::History>,
 ) -> (usize, Vec<(usize, usize)>, usize, HashMap<usize, usize>) {
     let area = frame.area();
     let t = theme::get();
@@ -1515,9 +1567,11 @@ pub fn render_diff(
             .constraints([Constraint::Length(sidebar_width), Constraint::Min(0)])
             .split(content_area);
 
+        let (files_area, history_area) =
+            super::super::history::split_sidebar(main_chunks[0], history.is_some());
         render_sidebar(
             frame,
-            main_chunks[0],
+            files_area,
             sidebar_items,
             sidebar_visible,
             collapsed_dirs,
@@ -1531,6 +1585,9 @@ pub fn render_diff(
             total_added,
             total_removed,
         );
+        if let Some(history) = history {
+            super::super::history::render_history(frame, history_area, history);
+        }
 
         main_chunks[1]
     } else {

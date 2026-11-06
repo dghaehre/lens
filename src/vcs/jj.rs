@@ -62,6 +62,77 @@ pub struct JjBackend {
 }
 
 impl JjBackend {
+    fn revision_summaries(
+        &self,
+        expression: &str,
+        limit: usize,
+    ) -> Result<Vec<RevisionSummary>, VcsError> {
+        // Stream order is newest-first, which is the order `jj log` shows
+        // and the order the picker wants — no reversing here.
+        let commits = self.resolve_revset(expression)?;
+
+        let repo = self.repo_snapshot()?;
+        let view = repo.view();
+        let wc_id = view.get_wc_commit_id(self.workspace.workspace_name());
+
+        let immutable: std::collections::HashSet<_> = self
+            .resolve_revset(&format!("immutable() & ({expression})"))?
+            .into_iter()
+            .map(|commit| commit.id().hex())
+            .collect();
+
+        Ok(commits
+            .into_iter()
+            .take(limit)
+            .map(|commit| {
+                // The revset symbol resolver decodes change ids from jj's
+                // `z-k` display alphabet, not raw hex — `reverse_hex()` is
+                // what round-trips through `resolve_ref`, `hex()` is not.
+                let change_id = commit.change_id().reverse_hex();
+                let id = change_id[..CHANGE_ID_PREFIX_LEN.min(change_id.len())].to_string();
+                let bookmarks = view
+                    .local_bookmarks_for_commit(commit.id())
+                    .map(|(name, _target)| name.as_str().to_string())
+                    .collect();
+                let summary = commit
+                    .description()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let unique_prefix_len = (1..=id.len())
+                    .find(|&len| {
+                        self.get_change_id(&id[..len])
+                            .is_ok_and(|resolved| resolved == change_id)
+                    })
+                    .unwrap_or(id.len());
+                let timestamp = chrono::DateTime::from_timestamp_millis(
+                    commit.committer().timestamp.timestamp.0,
+                )
+                .map(|date| {
+                    date.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_default();
+                RevisionSummary {
+                    author: commit.author().email.clone(),
+                    timestamp,
+                    unique_prefix_len,
+                    is_empty: commit.is_empty(repo.as_ref()).block_on().unwrap_or(false),
+                    is_immutable: immutable.contains(&commit.id().hex()),
+                    commit_id: commit.id().hex(),
+                    parent_ids: commit.parent_ids().iter().map(|id| id.hex()).collect(),
+                    id,
+                    bookmarks,
+                    summary,
+                    is_working_copy: wc_id == Some(commit.id()),
+                }
+            })
+            .collect())
+    }
+
     /// Open a jj workspace at or above `path` (the underlying `Workspace::load`
     /// walks upward to find `.jj/`).
     pub fn new(path: &Path) -> Result<Self, VcsError> {
@@ -467,73 +538,18 @@ impl VcsBackend for JjBackend {
     }
 
     fn list_revisions(&self, limit: usize) -> Result<Vec<RevisionSummary>, VcsError> {
-        // Stream order is newest-first, which is the order `jj log` shows
-        // and the order the picker wants — no reversing here.
-        let commits = match self.resolve_revset(PICKER_REVSET) {
-            Ok(commits) => commits,
-            Err(_) => self.resolve_revset(PICKER_REVSET_FALLBACK)?,
-        };
+        self.revision_summaries(PICKER_REVSET, limit)
+            .or_else(|_| self.revision_summaries(PICKER_REVSET_FALLBACK, limit))
+    }
 
-        let repo = self.repo_snapshot()?;
-        let view = repo.view();
-        let wc_id = view.get_wc_commit_id(self.workspace.workspace_name());
-
-        let immutable: std::collections::HashSet<_> = self
-            .resolve_revset(&format!("immutable() & ({PICKER_REVSET})"))?
-            .into_iter()
-            .map(|commit| commit.id().hex())
-            .collect();
-
-        Ok(commits
-            .into_iter()
-            .take(limit)
-            .map(|commit| {
-                // The revset symbol resolver decodes change ids from jj's
-                // `z-k` display alphabet, not raw hex — `reverse_hex()` is
-                // what round-trips through `resolve_ref`, `hex()` is not.
-                let change_id = commit.change_id().reverse_hex();
-                let id = change_id[..CHANGE_ID_PREFIX_LEN.min(change_id.len())].to_string();
-                let bookmarks = view
-                    .local_bookmarks_for_commit(commit.id())
-                    .map(|(name, _target)| name.as_str().to_string())
-                    .collect();
-                let summary = commit
-                    .description()
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let unique_prefix_len = (1..=id.len())
-                    .find(|&len| {
-                        self.get_change_id(&id[..len])
-                            .is_ok_and(|resolved| resolved == change_id)
-                    })
-                    .unwrap_or(id.len());
-                let timestamp = chrono::DateTime::from_timestamp_millis(
-                    commit.committer().timestamp.timestamp.0,
-                )
-                .map(|date| {
-                    date.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_default();
-                RevisionSummary {
-                    author: commit.author().email.clone(),
-                    timestamp,
-                    unique_prefix_len,
-                    is_empty: commit.is_empty(repo.as_ref()).block_on().unwrap_or(false),
-                    is_immutable: immutable.contains(&commit.id().hex()),
-                    commit_id: commit.id().hex(),
-                    parent_ids: commit.parent_ids().iter().map(|id| id.hex()).collect(),
-                    id,
-                    bookmarks,
-                    summary,
-                    is_working_copy: wc_id == Some(commit.id()),
-                }
-            })
-            .collect())
+    fn list_history_revisions(&self, targets: &[String]) -> Result<Vec<RevisionSummary>, VcsError> {
+        // Targets are resolved commit IDs, so even a review far outside the
+        // normal picker window remains present in this bounded neighborhood.
+        let targets = targets.join(" | ");
+        self.revision_summaries(
+            &format!("latest(({PICKER_REVSET}), 50) | ancestors(({targets}), 12) | descendants(({targets}), 2)"),
+            usize::MAX,
+        )
     }
 
     fn resolve_ref(&self, reference: &str) -> Result<String, VcsError> {

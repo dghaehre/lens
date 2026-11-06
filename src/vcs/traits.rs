@@ -51,6 +51,15 @@ pub trait VcsBackend {
         Err(VcsError::Unsupported("revision listing is jj-only".into()))
     }
 
+    /// Graph context around resolved review targets, including older changes
+    /// outside the revision picker's recent list.
+    fn list_history_revisions(
+        &self,
+        _targets: &[String],
+    ) -> Result<Vec<RevisionSummary>, VcsError> {
+        Err(VcsError::Unsupported("history is jj-only".into()))
+    }
+
     /// Resolve a user-supplied reference (commit-ish, branch, tag, revset)
     /// to a stable identifier — a 40-char hex SHA for git, a hex commit-id
     /// for jj.

@@ -5,6 +5,7 @@ mod context;
 mod coordinates;
 mod diff_algo;
 pub mod highlight;
+mod history;
 mod loader;
 mod pr_comment_editor;
 mod render;
