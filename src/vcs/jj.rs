@@ -32,6 +32,7 @@ use jj_lib::workspace::{Workspace, WorkspaceLoadError};
 
 use pollster::FutureExt as _;
 
+use super::github::{github_repo_from_remote, JjPrCommit, JjPrLookup};
 use super::traits::{VcsBackend, VcsKind};
 use super::types::{RevisionSummary, StackedCommitInfo, VcsError};
 
@@ -537,6 +538,80 @@ impl VcsBackend for JjBackend {
         }
     }
 
+    fn jj_pr_lookup(&self, head: &str, working_copy: bool) -> Result<JjPrLookup, VcsError> {
+        let repo = self.repo_snapshot()?;
+        let git_backend = jj_lib::git::get_git_backend(repo.store())
+            .map_err(|e| VcsError::Other(e.to_string()))?;
+        let git = git2::Repository::open(git_backend.git_repo_path())
+            .map_err(|e| VcsError::Other(e.to_string()))?;
+        let remotes = git.remotes().map_err(|e| VcsError::Other(e.to_string()))?;
+        let mut names: Vec<_> = remotes.iter().filter_map(Result::ok).flatten().collect();
+        // A fork is commonly origin, while its PRs live in upstream.
+        names.sort_by_key(|&name| {
+            (
+                match name {
+                    "upstream" => 0,
+                    "origin" => 1,
+                    _ => 2,
+                },
+                name,
+            )
+        });
+        let mut repositories = Vec::new();
+        for name in names {
+            if let Some(slug) = git
+                .find_remote(name)
+                .ok()
+                .and_then(|remote| remote.url().ok().and_then(github_repo_from_remote))
+            {
+                if !repositories
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&slug))
+                {
+                    repositories.push(slug);
+                }
+            }
+        }
+
+        let view = repo.view();
+        let candidate = |commit: &Commit| {
+            let mut bookmarks: Vec<_> = view
+                .local_bookmarks_for_commit(commit.id())
+                .filter(|(_, target)| target.as_normal() == Some(commit.id()))
+                .map(|(name, _)| name.as_str().to_owned())
+                .chain(
+                    view.all_remote_bookmarks()
+                        .filter(|(_, remote)| remote.target.as_normal() == Some(commit.id()))
+                        .map(|(symbol, _)| symbol.name.as_str().to_owned()),
+                )
+                .collect();
+            bookmarks.sort_unstable();
+            bookmarks.dedup();
+            JjPrCommit {
+                oid: commit.id().hex(),
+                bookmarks,
+            }
+        };
+        let head = self.resolve_single_commit(head)?;
+        let mut commits = vec![candidate(&head)];
+        if working_copy
+            && commits[0].bookmarks.is_empty()
+            && head.is_empty(repo.as_ref()).block_on().unwrap_or(false)
+        {
+            if let [parent] = head.parent_ids() {
+                let parent = repo
+                    .store()
+                    .get_commit(parent)
+                    .map_err(|e| VcsError::Other(e.to_string()))?;
+                commits.push(candidate(&parent));
+            }
+        }
+        Ok(JjPrLookup {
+            repositories,
+            commits,
+        })
+    }
+
     fn list_revisions(&self, limit: usize) -> Result<Vec<RevisionSummary>, VcsError> {
         self.revision_summaries(PICKER_REVSET, limit)
             .or_else(|_| self.revision_summaries(PICKER_REVSET_FALLBACK, limit))
@@ -763,6 +838,51 @@ mod tests {
         // After commit, @ is a new empty change. Add an unstaged edit:
         std::fs::write(path.join("a.txt"), "hello\nworld\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn pr_lookup_uses_bookmarks_on_the_selected_change_in_a_pure_jj_repo() {
+        if !jj_available() {
+            return;
+        }
+        let dir = setup_pure_jj_repo();
+        let path = dir.path();
+        run_jj(
+            path,
+            &[
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:fork/repo.git",
+            ],
+        );
+        run_jj(
+            path,
+            &[
+                "git",
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/base/repo",
+            ],
+        );
+        run_jj(path, &["bookmark", "create", "feature"]);
+        run_jj(path, &["commit", "-m", "feature"]);
+        let backend = JjBackend::new(path).unwrap();
+        let selected = backend.get_change_id("feature").unwrap();
+        let head = backend.resolve_ref(&selected).unwrap();
+        let lookup = backend.jj_pr_lookup(&head, false).unwrap();
+        assert_eq!(lookup.repositories, ["base/repo", "fork/repo"]);
+        assert_eq!(lookup.commits.len(), 1);
+        assert_eq!(lookup.commits[0].bookmarks, ["feature"]);
+
+        let working_copy = backend.resolve_ref("@").unwrap();
+        assert_ne!(head, working_copy);
+        let lookup = backend.jj_pr_lookup(&working_copy, true).unwrap();
+        assert_eq!(lookup.commits.len(), 2);
+        assert_eq!(lookup.commits[1].oid, head);
+        assert_eq!(lookup.commits[1].bookmarks, ["feature"]);
     }
 
     #[test]

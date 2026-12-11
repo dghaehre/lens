@@ -170,6 +170,19 @@ Priority: CLI flag > config file > `LENS_THEME` env var > OS auto-detect.
 
 Annotated lines display a `▍` gutter indicator. Use `I` to view, edit, delete, copy, or export all annotations.
 
+#### GitHub Pull Requests
+
+With an authenticated `gh` CLI, press `P` for PR details, checks, and conversation.
+To read inline review threads, press `I`, focus the source row with Up, and press
+Enter to switch to GitHub.
+
+In jj repositories with a GitHub.com remote, Lens looks up the change being
+reviewed. Select a change ID or bookmark with `b`, or start Lens with
+`lens --revset <change-id-or-bookmark>`. For a range, Lens uses its right
+endpoint. An empty, unbookmarked working copy can also find its parent's PR.
+If the displayed diff differs from the PR diff, threads are available read-only
+in the annotation list.
+
 #### Keybindings
 
 - `j/k` or arrow keys: Navigate

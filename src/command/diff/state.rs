@@ -11,8 +11,10 @@ use crate::command::diff::diff_algo::{
 use crate::command::diff::highlight::FileHighlighter;
 use crate::command::diff::pr_comment_editor::PrCommentIntent;
 use crate::command::diff::render::{compute_line_stats, LineStats};
-use crate::vcs::github::{resolve_pr_for_current_branch, GhClient, PrInfo, RealGhClient};
-use crate::vcs::VcsBackend;
+use crate::vcs::github::{
+    resolve_pr_for_current_branch, resolve_pr_for_jj, view_pr, GhClient, PrInfo, RealGhClient,
+};
+use crate::vcs::{VcsBackend, VcsKind};
 
 use crate::command::diff::search::SearchState;
 use crate::command::diff::types::{
@@ -22,6 +24,13 @@ use crate::command::diff::types::{
 use crate::vcs::StackedCommitInfo;
 
 pub use crate::command::diff::annotation_store::{Annotation, AnnotationId, AnnotationTarget};
+
+#[derive(PartialEq, Eq)]
+struct JjReview {
+    head: String,
+    base: Option<String>,
+    working_copy: bool,
+}
 
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum PendingKey {
@@ -221,9 +230,10 @@ pub struct AppState {
     /// the user sees a fresh fetch, but the local store owns a SQLite
     /// connection we can't cheaply re-open.
     inactive_local_store: Option<Box<dyn AnnotationStore>>,
-    /// Resolved PR for the current branch. `None` until the first switch to
-    /// `Github` (or until discovery fails); subsequent switches reuse this.
+    /// Resolved PR for the current branch or reviewed jj revision.
     pub pr_info: Option<PrInfo>,
+    jj_review: Option<JjReview>,
+    github_diff_matches: bool,
     /// One-shot status string for the footer (e.g., "no PR for branch",
     /// "gh not installed"). Cleared on the next successful source switch.
     pub annotation_source_status: Option<String>,
@@ -403,6 +413,8 @@ impl AppState {
             annotation_source: AnnotationSource::Local,
             inactive_local_store: None,
             pr_info: None,
+            jj_review: None,
+            github_diff_matches: false,
             annotation_source_status: None,
             loading_message: None,
             pending_gh_action: None,
@@ -452,141 +464,174 @@ impl AppState {
         self.store.capabilities().read_only
     }
 
-    /// Switch the active annotation store. On success the cache is reloaded
-    /// from the new backend. On failure the state is left untouched and the
-    /// error is returned (also stashed in `annotation_source_status` so the
-    /// footer can surface it).
-    ///
-    /// Switching INTO GitHub always builds a fresh `GithubStore` (one
-    /// network round-trip) so the user sees current PR threads. Switching
-    /// back to Local restores the parked SQLite store; the GitHub store is
-    /// dropped.
-    ///
-    /// `backend` is used to resolve the local `HEAD` so we can detect
-    /// "checkout drift" (local HEAD != PR head SHA). When the SHAs differ,
-    /// the GitHub store is built read-only because line numbers wouldn't
-    /// line up reliably for writes.
+    /// Update the GitHub target after loading or navigating the reviewed diff.
+    /// Return whether an existing PR or GitHub store was invalidated.
+    pub fn sync_jj_review(&mut self, backend: &dyn VcsBackend) -> bool {
+        if backend.kind() != VcsKind::Jj {
+            return false;
+        }
+        let range = self
+            .diff_reference
+            .as_deref()
+            .and_then(crate::commit_reference::split_endpoint_range);
+        let selected = self
+            .current_commit()
+            .map(|commit| commit.commit_id.as_str());
+        let head_ref = selected.or_else(|| range.map(|(_, to)| to)).unwrap_or("@");
+        let review = backend.resolve_ref(head_ref).ok().map(|head| {
+            let base = match (selected, range, self.diff_reference.as_deref()) {
+                (_, Some((from, _)), _) => backend.resolve_ref(from),
+                (None, None, Some(reference)) if reference != "HEAD" => {
+                    backend.resolve_ref(reference)
+                }
+                _ => backend.resolve_ref(&format!("({head})-")),
+            }
+            .ok();
+            JjReview {
+                head,
+                base,
+                working_copy: selected.is_none() && range.is_none(),
+            }
+        });
+        if self.jj_review == review {
+            return false;
+        }
+        self.jj_review = review;
+        let invalidated = self.pr_info.take().is_some();
+        self.restore_local_store();
+        self.annotation_source_status = None;
+        invalidated
+    }
+
+    fn resolve_pr(&self, backend: &dyn VcsBackend, gh: &dyn GhClient) -> Result<PrInfo, String> {
+        if backend.kind() == VcsKind::Git {
+            return resolve_pr_for_current_branch(gh).map_err(|e| e.to_string());
+        }
+        let review = self
+            .jj_review
+            .as_ref()
+            .ok_or("could not resolve the reviewed jj revision")?;
+        let lookup = backend
+            .jj_pr_lookup(&review.head, review.working_copy)
+            .map_err(|e| e.to_string())?;
+        resolve_pr_for_jj(gh, &lookup).map_err(|e| e.to_string())
+    }
+
+    fn remember_pr_error(&mut self, message: String) -> String {
+        self.annotation_source_status = Some(message.clone());
+        message
+    }
+
+    pub fn refresh_pr_info(&mut self, backend: &dyn VcsBackend) -> Result<&PrInfo, String> {
+        let gh = RealGhClient;
+        let result = match &self.pr_info {
+            Some(pr) if backend.kind() == VcsKind::Jj => {
+                view_pr(&gh, Some(&pr.url)).map_err(|e| e.to_string())
+            }
+            _ => self.resolve_pr(backend, &gh),
+        };
+        let pr = result.map_err(|e| self.remember_pr_error(e))?;
+        if backend.kind() == VcsKind::Jj
+            && self
+                .pr_info
+                .as_ref()
+                .is_some_and(|old| old.head_oid != pr.head_oid || old.base_oid != pr.base_oid)
+        {
+            self.restore_local_store();
+        }
+        self.pr_info = Some(pr);
+        Ok(self.pr_info.as_ref().expect("PR just resolved"))
+    }
+
+    fn pr_for_annotations(
+        &mut self,
+        backend: &dyn VcsBackend,
+        gh: &dyn GhClient,
+    ) -> Result<PrInfo, String> {
+        if backend.kind() == VcsKind::Git {
+            if let Some(pr) = &self.pr_info {
+                return Ok(pr.clone());
+            }
+        }
+        let pr = self
+            .resolve_pr(backend, gh)
+            .map_err(|e| self.remember_pr_error(e))?;
+        self.pr_info = Some(pr.clone());
+        Ok(pr)
+    }
+
+    fn pr_diff_matches(&self, backend: &dyn VcsBackend, pr: &PrInfo) -> bool {
+        if backend.kind() == VcsKind::Git {
+            return backend
+                .resolve_ref("HEAD")
+                .is_ok_and(|head| head == pr.head_oid);
+        }
+        let Some(review) = &self.jj_review else {
+            return false;
+        };
+        // GitHub compares the PR head with its merge base, which can differ
+        // from the current tip of the base branch.
+        review.head == pr.head_oid
+            && review.base.is_some()
+            && [&pr.base_oid, &pr.head_oid]
+                .iter()
+                .all(|oid| oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+            && backend
+                .resolve_ref(&format!("heads(::{} & ::{})", pr.base_oid, pr.head_oid))
+                .ok()
+                .as_ref()
+                == review.base.as_ref()
+    }
+
+    fn restore_local_store(&mut self) {
+        if let Some(store) = self.inactive_local_store.take() {
+            self.store = store;
+            self.annotation_source = AnnotationSource::Local;
+            self.annotation_source_status = None;
+            self.github_diff_matches = false;
+            self.reload_annotations();
+        }
+    }
+
     pub fn switch_annotation_source(
         &mut self,
         target: AnnotationSource,
         backend: &dyn VcsBackend,
     ) -> Result<(), String> {
-        let local_head = backend.resolve_ref("HEAD").ok();
-        self.switch_annotation_source_inner(target, local_head, Box::new(RealGhClient))
-    }
-
-    /// Resolve the PR for the current branch (caching into `pr_info`) without
-    /// changing the active annotation source or building a `GithubStore`.
-    /// Used by features that only need PR metadata — the PR description
-    /// modal in particular. On failure the error is stashed in
-    /// `annotation_source_status` so the footer can surface it, mirroring
-    /// the source-switch flow.
-    pub fn ensure_pr_info(&mut self) -> Result<&PrInfo, String> {
-        self.ensure_pr_info_with(Box::new(RealGhClient))
-    }
-
-    pub fn ensure_pr_info_with(&mut self, gh: Box<dyn GhClient>) -> Result<&PrInfo, String> {
-        if self.pr_info.is_none() {
-            match resolve_pr_for_current_branch(&*gh) {
-                Ok(pr) => self.pr_info = Some(pr),
-                Err(e) => {
-                    let msg = e.to_string();
-                    self.annotation_source_status = Some(msg.clone());
-                    return Err(msg);
-                }
-            }
-        }
-        Ok(self.pr_info.as_ref().expect("pr_info populated above"))
-    }
-
-    /// Force-refresh `pr_info` from `gh`. Use this when callers need mutable
-    /// fields (status, mergeability, CI checks) to be current — e.g. each
-    /// time the user opens the PR description modal.
-    pub fn refresh_pr_info(&mut self) -> Result<&PrInfo, String> {
-        self.pr_info = None;
-        self.ensure_pr_info()
-    }
-
-    /// Inner form of [`switch_annotation_source`] with the local HEAD and
-    /// `gh` runner injected directly. Tests call this to stub out both;
-    /// production code goes through the wrapper above.
-    pub fn switch_annotation_source_inner(
-        &mut self,
-        target: AnnotationSource,
-        local_head: Option<String>,
-        gh: Box<dyn GhClient>,
-    ) -> Result<(), String> {
         if target == self.annotation_source {
             return Ok(());
         }
-
-        if target == AnnotationSource::Github && self.review_context.is_some() {
-            let msg =
-                "GitHub annotations are unavailable while reviewing an immutable historical revset"
-                    .to_string();
-            self.annotation_source_status = Some(msg.clone());
-            return Err(msg);
+        if target == AnnotationSource::Local {
+            self.restore_local_store();
+            return Ok(());
         }
 
-        match target {
-            AnnotationSource::Github => {
-                // Resolve once and cache; subsequent switches reuse PrInfo
-                // but always rebuild the store for a fresh fetch.
-                if self.pr_info.is_none() {
-                    match resolve_pr_for_current_branch(&*gh) {
-                        Ok(pr) => self.pr_info = Some(pr),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            self.annotation_source_status = Some(msg.clone());
-                            return Err(msg);
-                        }
-                    }
-                }
-                let pr = self.pr_info.clone().expect("pr_info populated above");
-                // Writable only if the local checkout matches the PR head;
-                // otherwise we'd be posting comments anchored to lines
-                // that don't exist on the remote (GitHub rejects with 422).
-                let writable = match local_head.as_deref() {
-                    Some(h) => h == pr.head_oid.as_str(),
-                    None => false,
-                };
-                match GithubStore::new(pr, gh, writable) {
-                    Ok(gh_store) => {
-                        // Park the local store so we can restore it on
-                        // switch-back without re-opening sqlite.
-                        let prev =
-                            std::mem::replace(&mut self.store, Box::new(InMemoryStore::new()));
-                        self.inactive_local_store = Some(prev);
-                        self.store = Box::new(gh_store);
-                        self.annotation_source = AnnotationSource::Github;
-                        self.annotation_source_status = if writable {
-                            None
-                        } else {
-                            Some("checkout drift: local HEAD != PR head — read-only".to_string())
-                        };
-                        self.load_annotations_for_current_files();
-                        Ok(())
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        self.annotation_source_status = Some(msg.clone());
-                        Err(msg)
-                    }
-                }
+        let gh = Box::new(RealGhClient);
+        let pr = self.pr_for_annotations(backend, &*gh)?;
+        let writable = self.pr_diff_matches(backend, &pr);
+        let gh_store = GithubStore::new(pr, gh, writable)
+            .map_err(|e| self.remember_pr_error(e.to_string()))?;
+        let previous = std::mem::replace(&mut self.store, Box::new(gh_store));
+        self.inactive_local_store = Some(previous);
+        self.annotation_source = AnnotationSource::Github;
+        self.github_diff_matches = writable;
+        self.annotation_source_status = (!writable).then(|| {
+            if backend.kind() == VcsKind::Jj {
+                "reviewed diff differs from the PR diff. Threads are read-only".to_string()
+            } else {
+                "checkout drift: local HEAD != PR head — read-only".to_string()
             }
-            AnnotationSource::Local => {
-                let restored = self
-                    .inactive_local_store
-                    .take()
-                    .ok_or_else(|| "internal: no local store to restore".to_string())?;
-                // Drop the github store; it's stateless and rebuilds cheaply.
-                self.store = restored;
-                self.annotation_source = AnnotationSource::Local;
-                self.annotation_source_status = None;
-                self.load_annotations_for_current_files();
-                Ok(())
-            }
-        }
+        });
+        self.reload_annotations();
+        Ok(())
+    }
+
+    /// jj can show the full PR conversation in the list even when the
+    /// currently displayed diff cannot safely anchor those threads.
+    pub fn github_threads_match_diff(&self) -> bool {
+        self.annotation_source != AnnotationSource::Github
+            || self.jj_review.is_none()
+            || self.github_diff_matches
     }
 
     /// Copy the selected annotation's root comment to the *other* annotation
@@ -599,49 +644,22 @@ impl AppState {
         id: &AnnotationId,
         backend: &dyn VcsBackend,
     ) -> Result<(), String> {
-        let local_head = backend.resolve_ref("HEAD").ok();
-        self.copy_annotation_to_other_source_inner(id, local_head, Box::new(RealGhClient))
-    }
-
-    pub fn copy_annotation_to_other_source_inner(
-        &mut self,
-        id: &AnnotationId,
-        local_head: Option<String>,
-        gh: Box<dyn GhClient>,
-    ) -> Result<(), String> {
         let ann = self
             .get_annotation_by_id(id)
             .cloned()
             .ok_or_else(|| "annotation not found".to_string())?;
 
-        if self.annotation_source == AnnotationSource::Local && ann.review_context.is_some() {
-            let msg = "historical-revset annotations cannot be copied to GitHub".to_string();
-            self.annotation_source_status = Some(msg.clone());
-            return Err(msg);
-        }
-
         match self.annotation_source {
             AnnotationSource::Local => {
-                if self.pr_info.is_none() {
-                    match resolve_pr_for_current_branch(&*gh) {
-                        Ok(pr) => self.pr_info = Some(pr),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            self.annotation_source_status = Some(msg.clone());
-                            return Err(msg);
-                        }
-                    }
-                }
-                let pr = self.pr_info.clone().expect("pr_info populated above");
-                let writable = match local_head.as_deref() {
-                    Some(h) => h == pr.head_oid.as_str(),
-                    None => false,
-                };
-                if !writable {
-                    let msg =
-                        "checkout drift: local HEAD != PR head — cannot push to github".to_string();
-                    self.annotation_source_status = Some(msg.clone());
-                    return Err(msg);
+                let gh = Box::new(RealGhClient);
+                let pr = self.pr_for_annotations(backend, &*gh)?;
+                if !self.pr_diff_matches(backend, &pr) {
+                    let msg = if backend.kind() == VcsKind::Jj {
+                        "reviewed diff differs from the PR diff. Cannot copy to GitHub"
+                    } else {
+                        "checkout drift: local HEAD != PR head — cannot push to github"
+                    };
+                    return Err(self.remember_pr_error(msg.to_string()));
                 }
                 let mut gh_store = GithubStore::new(pr, gh, true).map_err(|e| {
                     let msg = e.to_string();
@@ -672,7 +690,7 @@ impl AppState {
                 let draft = NewAnnotation {
                     filename: ann.filename.clone(),
                     target: ann.target.clone(),
-                    review_context: ann.review_context.clone(),
+                    review_context: self.review_context.clone(),
                     content: ann.root().content.clone(),
                     origin: "ui".to_string(),
                     created_at: SystemTime::now(),
@@ -693,10 +711,14 @@ impl AppState {
     /// the cache simply stays empty if the store can't be read.
     fn load_annotations_for_current_files(&mut self) {
         let filenames: Vec<String> = self.file_diffs.iter().map(|f| f.filename.clone()).collect();
-        match self
-            .store
-            .list_for_files_in_context(&filenames, self.review_context.as_ref())
-        {
+        let result =
+            if self.annotation_source == AnnotationSource::Github && self.jj_review.is_some() {
+                self.store.list()
+            } else {
+                self.store
+                    .list_for_files_in_context(&filenames, self.review_context.as_ref())
+            };
+        match result {
             Ok(list) => self.annotations = list,
             Err(_) => self.annotations.clear(),
         }
@@ -1420,6 +1442,9 @@ impl AppState {
     /// in the diff. Line-range annotations are orphaned if the file is gone
     /// or if the saved line range falls outside the relevant panel's content.
     pub fn is_annotation_orphaned(&self, ann: &Annotation) -> bool {
+        if !self.github_threads_match_diff() {
+            return true;
+        }
         let Some(file_diff) = self.file_diffs.iter().find(|f| f.filename == ann.filename) else {
             return true;
         };

@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use super::github::JjPrLookup;
 use super::types::{RevisionSummary, StackedCommitInfo, VcsError};
 
 /// Which VCS backend is in use. The staging-area code paths
@@ -42,6 +43,13 @@ pub trait VcsBackend {
     /// Currently checked-out branch name (git) or bookmark(s) at `@` (jj).
     /// Returns `Ok(None)` in detached-HEAD or no-bookmark cases.
     fn get_current_branch(&self) -> Result<Option<String>, VcsError>;
+
+    /// GitHub lookup context for the exact revision selected in a jj review.
+    fn jj_pr_lookup(&self, _head: &str, _working_copy: bool) -> Result<JjPrLookup, VcsError> {
+        Err(VcsError::Unsupported(
+            "jj pull request lookup requires a jj repository".into(),
+        ))
+    }
 
     /// Recent revisions suitable for a "pick a diff base" picker, newest
     /// first, capped at `limit`. Git has no implementation yet — there `b`

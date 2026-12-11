@@ -6,6 +6,7 @@
 //! `GhClient` so they can exercise the JSON-parsing layer without shelling
 //! out.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -22,6 +23,7 @@ pub enum GhError {
     /// `gh` reported "you are not logged in" (or similar). The original
     /// stderr is preserved for display.
     NotAuthenticated(String),
+    NoPrForRevision,
     /// The current branch has no associated PR.
     NoPrForBranch,
     /// Any other non-zero exit from `gh`. Holds the trimmed stderr.
@@ -38,6 +40,9 @@ impl std::fmt::Display for GhError {
                 "`gh` CLI not found on PATH (install from https://cli.github.com)"
             ),
             Self::NotAuthenticated(msg) => write!(f, "gh not authenticated: {}", msg),
+            Self::NoPrForRevision => {
+                write!(f, "no pull request found for the reviewed jj revision")
+            }
             Self::NoPrForBranch => write!(f, "no pull request found for the current branch"),
             Self::GhFailure(msg) => write!(f, "gh: {}", msg),
             Self::ParseError(msg) => write!(f, "could not parse gh response: {}", msg),
@@ -347,6 +352,173 @@ struct PrReviewJson {
     submitted_at: String,
 }
 
+pub struct JjPrCommit {
+    pub oid: String,
+    pub bookmarks: Vec<String>,
+}
+
+pub struct JjPrLookup {
+    pub repositories: Vec<String>,
+    pub commits: Vec<JjPrCommit>,
+}
+
+pub fn github_repo_from_remote(url: &str) -> Option<String> {
+    let path = [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+    ]
+    .into_iter()
+    .find_map(|prefix| url.strip_prefix(prefix))?
+    .trim_end_matches('/');
+    let (owner, repo) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
+    [owner, repo]
+        .iter()
+        .all(|part| {
+            !part.is_empty()
+                && *part != "."
+                && *part != ".."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .then(|| format!("{owner}/{repo}"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BookmarkPr {
+    url: String,
+    head_ref_oid: String,
+}
+
+#[derive(Deserialize)]
+struct CommitPr {
+    html_url: String,
+    head: CommitPrHead,
+}
+
+#[derive(Deserialize)]
+struct CommitPrHead {
+    sha: String,
+}
+
+struct RevisionPrMatches {
+    exact: bool,
+    urls: BTreeSet<String>,
+}
+
+/// Look up the selected commit before trying the parent of an empty working
+/// copy. A bookmark can identify a PR even when its local commit was rewritten.
+pub fn resolve_pr_for_jj(gh: &dyn GhClient, lookup: &JjPrLookup) -> Result<PrInfo, GhError> {
+    if lookup.repositories.is_empty() {
+        return Err(GhError::GhFailure(
+            "no github.com remote configured for this jj repository".into(),
+        ));
+    }
+    let mut first_error = None;
+    for commit in &lookup.commits {
+        let mut bookmark_matches = BTreeSet::new();
+        for repo in &lookup.repositories {
+            match find_revision_pr(gh, repo, commit) {
+                Ok(matches) if matches.exact => {
+                    return view_unique_revision_pr(gh, matches.urls, &commit.oid);
+                }
+                Ok(matches) => bookmark_matches.extend(matches.urls),
+                Err(e @ (GhError::NotInstalled | GhError::NotAuthenticated(_))) => return Err(e),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if !bookmark_matches.is_empty() {
+            return view_unique_revision_pr(gh, bookmark_matches, &commit.oid);
+        }
+    }
+    Err(first_error.unwrap_or(GhError::NoPrForRevision))
+}
+
+fn view_unique_revision_pr(
+    gh: &dyn GhClient,
+    urls: BTreeSet<String>,
+    oid: &str,
+) -> Result<PrInfo, GhError> {
+    if urls.len() > 1 {
+        return Err(GhError::GhFailure(format!(
+            "multiple pull requests match jj revision {oid}"
+        )));
+    }
+    let url = urls.into_iter().next().ok_or(GhError::NoPrForRevision)?;
+    view_pr(gh, Some(&url))
+}
+
+fn find_revision_pr(
+    gh: &dyn GhClient,
+    repo: &str,
+    commit: &JjPrCommit,
+) -> Result<RevisionPrMatches, GhError> {
+    let mut bookmark_matches = BTreeMap::new();
+    let repo_selector = format!("github.com/{repo}");
+    for bookmark in &commit.bookmarks {
+        let stdout = gh.run(&[
+            "pr",
+            "list",
+            "--repo",
+            &repo_selector,
+            "--state",
+            "open",
+            "--limit",
+            "100",
+            "--head",
+            bookmark,
+            "--json",
+            "url,headRefOid",
+        ])?;
+        let found: Vec<BookmarkPr> = serde_json::from_str(&stdout)
+            .map_err(|e| GhError::ParseError(format!("gh pr list: {e}")))?;
+        bookmark_matches.extend(found.into_iter().map(|pr| (pr.url, pr.head_ref_oid)));
+    }
+
+    let mut exact_matches: BTreeSet<_> = bookmark_matches
+        .iter()
+        .filter(|(_, oid)| **oid == commit.oid)
+        .map(|(url, _)| url.clone())
+        .collect();
+    if exact_matches.is_empty() {
+        let path = format!("repos/{repo}/commits/{}/pulls", commit.oid);
+        match gh.run(&[
+            "api",
+            "--hostname",
+            "github.com",
+            "--paginate",
+            "--slurp",
+            &path,
+        ]) {
+            Ok(stdout) => {
+                let pages: Vec<Vec<CommitPr>> = serde_json::from_str(&stdout)
+                    .map_err(|e| GhError::ParseError(format!("gh api {path}: {e}")))?;
+                // The endpoint also returns PRs that merely contain this commit.
+                exact_matches.extend(
+                    pages
+                        .into_iter()
+                        .flatten()
+                        .filter(|pr| pr.head.sha == commit.oid)
+                        .map(|pr| pr.html_url),
+                );
+            }
+            Err(GhError::GhFailure(msg)) if msg.contains("HTTP 404") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let exact = !exact_matches.is_empty();
+    let urls = if exact {
+        exact_matches
+    } else {
+        bookmark_matches.into_keys().collect()
+    };
+    Ok(RevisionPrMatches { exact, urls })
+}
+
 /// Look up the PR associated with the current branch using `gh pr view`.
 ///
 /// `gh pr view --json` does not expose `baseRepository` as a top-level
@@ -359,14 +531,22 @@ struct PrReviewJson {
 /// `NotInstalled` → suggest installing `gh`; `NotAuthenticated` → suggest
 /// `gh auth login`; `NoPrForBranch` → silently stay on the local source.
 pub fn resolve_pr_for_current_branch(gh: &dyn GhClient) -> Result<PrInfo, GhError> {
-    let stdout = gh.run(&[
+    view_pr(gh, None)
+}
+
+pub fn view_pr(gh: &dyn GhClient, url: Option<&str>) -> Result<PrInfo, GhError> {
+    let mut args = vec![
         "pr",
         "view",
         "--json",
         "id,number,url,title,body,baseRefName,headRefName,baseRefOid,headRefOid,\
          state,isDraft,mergeable,reviewDecision,statusCheckRollup,\
          author,comments,reviews",
-    ])?;
+    ];
+    if let Some(url) = url {
+        args.extend(["--", url]);
+    }
+    let stdout = gh.run(&args)?;
     let parsed: PrViewJson = serde_json::from_str(&stdout)
         .map_err(|e| GhError::ParseError(format!("gh pr view: {}", e)))?;
 
@@ -595,19 +775,20 @@ fn parse_repo_from_pr_url(url: &str) -> Result<(String, String), GhError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     /// Minimal fake `GhClient` for unit tests. Returns a queued response per
     /// call; panics if the queue is exhausted so missing fixtures surface
     /// loudly.
     pub struct FakeGh {
-        responses: Mutex<Vec<Result<String, GhError>>>,
+        responses: Mutex<VecDeque<Result<String, GhError>>>,
     }
 
     impl FakeGh {
         pub fn with(responses: Vec<Result<String, GhError>>) -> Self {
             Self {
-                responses: Mutex::new(responses),
+                responses: Mutex::new(responses.into()),
             }
         }
     }
@@ -617,9 +798,69 @@ mod tests {
             self.responses
                 .lock()
                 .unwrap()
-                .pop()
+                .pop_front()
                 .expect("FakeGh: no more queued responses")
         }
+    }
+
+    #[test]
+    fn jj_pr_lookup_prefers_exact_head_to_rewritten_bookmark_match() {
+        let gh = FakeGh::with(vec![
+            Ok(r#"[{"url":"https://github.com/upstream/repo/pull/1","headRefOid":"old"}]"#.into()),
+            Ok("[[]]".into()),
+            Ok(r#"[{"url":"https://github.com/fork/repo/pull/2","headRefOid":"reviewed"}]"#.into()),
+            Ok(r#"{
+                "id":"PR_2","number":2,"url":"https://github.com/fork/repo/pull/2","title":"PR",
+                "baseRefName":"main","headRefName":"feature","baseRefOid":"base","headRefOid":"reviewed"
+            }"#.into()),
+        ]);
+        let lookup = JjPrLookup {
+            repositories: vec!["upstream/repo".into(), "fork/repo".into()],
+            commits: vec![JjPrCommit {
+                oid: "reviewed".into(),
+                bookmarks: vec!["feature".into()],
+            }],
+        };
+        assert_eq!(resolve_pr_for_jj(&gh, &lookup).unwrap().number, 2);
+    }
+
+    #[test]
+    fn jj_pr_lookup_ignores_a_pr_that_only_contains_the_selected_commit() {
+        let gh = FakeGh::with(vec![Ok(r#"[[
+            {"html_url":"https://github.com/o/r/pull/1","head":{"sha":"other"}}
+        ]]"#
+        .into())]);
+        let lookup = JjPrLookup {
+            repositories: vec!["o/r".into()],
+            commits: vec![JjPrCommit {
+                oid: "reviewed".into(),
+                bookmarks: Vec::new(),
+            }],
+        };
+        assert!(matches!(
+            resolve_pr_for_jj(&gh, &lookup),
+            Err(GhError::NoPrForRevision)
+        ));
+    }
+
+    #[test]
+    fn jj_pr_lookup_reads_a_unique_bookmark_pr_after_a_local_rewrite() {
+        let gh = FakeGh::with(vec![
+            Ok(r#"[{"url":"https://github.com/o/r/pull/1","headRefOid":"pushed"}]"#.into()),
+            Err(GhError::GhFailure("Not Found (HTTP 404)".into())),
+            Ok(r#"{
+                "id":"PR_1","number":1,"url":"https://github.com/o/r/pull/1","title":"PR",
+                "baseRefName":"main","headRefName":"feature","baseRefOid":"base","headRefOid":"pushed"
+            }"#.into()),
+        ]);
+        let lookup = JjPrLookup {
+            repositories: vec!["o/r".into()],
+            commits: vec![JjPrCommit {
+                oid: "rewritten".into(),
+                bookmarks: vec!["feature".into()],
+            }],
+        };
+        assert_eq!(resolve_pr_for_jj(&gh, &lookup).unwrap().head_oid, "pushed");
     }
 
     #[test]

@@ -97,6 +97,7 @@ fn navigate_stacked_commit(
     {
         state.set_review_context(review_context_for_commit(&commit_id, backend));
         let file_diffs = load_single_commit_diffs(&commit_id, &options.file, backend);
+        state.sync_jj_review(backend);
         state.reload(file_diffs, None);
         state.load_stacked_viewed_files();
         true
@@ -371,6 +372,9 @@ fn jump_to_annotation(
     visible_height: usize,
     max_scroll: usize,
 ) {
+    if !state.github_threads_match_diff() {
+        return;
+    }
     let filename = ann.filename.clone();
     let target = ann.target.clone();
     let Some(file_index) = state.file_diffs.iter().position(|f| f.filename == filename) else {
@@ -820,6 +824,9 @@ fn build_annotation_list(
     let snippets: Vec<Vec<(usize, String)>> = annotations
         .iter()
         .map(|ann| {
+            if !state.github_threads_match_diff() {
+                return Vec::new();
+            }
             state
                 .file_diffs
                 .iter()
@@ -1257,6 +1264,7 @@ fn apply_revset_review(
     state.set_diff_reference(Some(raw.to_string()));
     options.reference = None;
     options.revset = Some(raw.to_string());
+    state.sync_jj_review(backend);
     state.reload(file_diffs, None);
     state.load_stacked_viewed_files();
     Ok(())
@@ -1301,6 +1309,7 @@ fn run_app_internal(
         state.init_stacked_mode(commits);
     }
     state.set_review_context(review_context);
+    state.sync_jj_review(backend);
     state.reload_annotations();
 
     // Now enter TUI mode
@@ -1350,6 +1359,21 @@ fn run_app_internal(
                 crate::commit_reference::split_endpoint_range(r.as_str()).is_some()
             }) {
                 state.set_review_context(review_context_for_range(&options, backend));
+            }
+            let was_github = state.annotation_source == AnnotationSource::Github;
+            if state.sync_jj_review(backend) {
+                if active_modal.as_ref().is_some_and(|modal| {
+                    matches!(
+                        modal.content,
+                        ModalContent::Annotations { .. } | ModalContent::PrDescription { .. }
+                    )
+                }) {
+                    active_modal = None;
+                }
+                pr_comment_editor = None;
+                if was_github {
+                    annotation_editor = None;
+                }
             }
             // Pass changed files to reload so it can unmark them from viewed
             let changed_files = pending_changed_files.take();
@@ -1459,7 +1483,7 @@ fn run_app_internal(
                     state.current_commit_index,
                     state.stacked_commits.len(),
                     &side_by_side,
-                    if state.show_annotations {
+                    if state.show_annotations && state.github_threads_match_diff() {
                         state.annotations.as_slice()
                     } else {
                         &[]
@@ -1621,11 +1645,7 @@ fn run_app_internal(
                     active_modal = Some(modal);
                 }
                 PendingGhAction::ShowPrDescription => {
-                    // Two `gh` calls + a modal build. Errors are swallowed
-                    // here to match the pre-defer behaviour: refresh failures
-                    // are already stashed into `annotation_source_status` by
-                    // `refresh_pr_info`, surfaced by the footer next frame.
-                    if let Ok(pr) = state.refresh_pr_info() {
+                    if let Ok(pr) = state.refresh_pr_info(backend) {
                         let title = format!("{} · {}", pr.slug(), pr.title);
                         let body = build_pr_body_markdown(pr);
                         let inline_threads = crate::vcs::github::count_review_threads(
@@ -1641,6 +1661,8 @@ fn run_app_internal(
                             &body,
                             term_width,
                         ));
+                    } else if let Some(error) = state.annotation_source_status.clone() {
+                        active_modal = Some(Modal::info("GitHub pull request", error));
                     }
                 }
                 PendingGhAction::SubmitPrComment { intent, body } => {
@@ -1667,7 +1689,7 @@ fn run_app_internal(
 
                     match result {
                         Ok(()) => {
-                            if let Ok(pr) = state.refresh_pr_info() {
+                            if let Ok(pr) = state.refresh_pr_info(backend) {
                                 let title = format!("{} · {}", pr.slug(), pr.title);
                                 let body_md = build_pr_body_markdown(pr);
                                 let inline_threads = crate::vcs::github::count_review_threads(
@@ -1743,6 +1765,12 @@ fn run_app_internal(
 
         // Process all pending events
         while let Some(app_event) = pending_events.pop_front() {
+            if matches!(app_event, AppEvent::Input(_))
+                && (state.needs_reload || state.pending_gh_action.is_some())
+            {
+                pending_events.push_front(app_event);
+                break;
+            }
             let current_event = match app_event {
                 AppEvent::Watch(WatchEvent::Files { changed_files }) => {
                     // Follow jj rewrites, but still load both sides from the
@@ -3143,6 +3171,7 @@ fn run_app_internal(
                             // when annotations are hidden — the mode would
                             // act on invisible targets.
                             if state.show_annotations
+                                && state.github_threads_match_diff()
                                 && state.annotation_select.is_none()
                                 && !state.annotations.is_empty()
                             {
@@ -3659,6 +3688,10 @@ fn run_app_internal(
                                             KeyBind {
                                                 key: "I",
                                                 description: "View all annotations",
+                                            },
+                                            KeyBind {
+                                                key: "P",
+                                                description: "Show the GitHub pull request",
                                             },
                                             KeyBind {
                                                 key: "A",
