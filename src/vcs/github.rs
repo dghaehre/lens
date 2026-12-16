@@ -623,6 +623,12 @@ pub fn view_pr(gh: &dyn GhClient, url: Option<&str>) -> Result<PrInfo, GhError> 
     })
 }
 
+/// Open an already resolved pull request in the user's browser.
+pub fn open_pr_in_browser(gh: &dyn GhClient, pr: &PrInfo) -> Result<(), GhError> {
+    gh.run(&["pr", "view", "--web", "--", &pr.url])?;
+    Ok(())
+}
+
 /// Post an issue-level comment ("Conversation" tab) on the PR. The body
 /// is piped through stdin so it can contain newlines, quotes, and shell
 /// metacharacters safely. Empty bodies are rejected by `gh` itself, so

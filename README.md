@@ -173,6 +173,7 @@ Annotated lines display a `▍` gutter indicator. Use `I` to view, edit, delete,
 #### GitHub Pull Requests
 
 With an authenticated `gh` CLI, press `P` for PR details, checks, and conversation.
+From the PR view, press `o` to open the pull request in your browser.
 To read inline review threads, press `I`, focus the source row with Up, and press
 Enter to switch to GitHub.
 

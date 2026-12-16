@@ -2218,6 +2218,22 @@ fn run_app_internal(
                                         Some(PrCommentEditor::new(PrCommentIntent::Approve, slug));
                                     active_modal = None;
                                 }
+                                ModalResult::PrOpenInBrowser => {
+                                    use crate::vcs::github::{open_pr_in_browser, RealGhClient};
+
+                                    let result = state
+                                        .pr_info
+                                        .as_ref()
+                                        .ok_or_else(|| "No pull request is selected".to_string())
+                                        .and_then(|pr| {
+                                            open_pr_in_browser(&RealGhClient, pr)
+                                                .map_err(|e| e.to_string())
+                                        });
+                                    if let Err(error) = result {
+                                        active_modal =
+                                            Some(Modal::info("Could not open pull request", error));
+                                    }
+                                }
                                 ModalResult::Dismissed | ModalResult::Selected(_, _) => {
                                     active_modal = None;
                                 }

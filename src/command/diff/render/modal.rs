@@ -209,6 +209,8 @@ pub enum ModalResult {
     /// User pressed `a` in the PR description modal — opens an editor for
     /// an approving review (body becomes the review summary).
     PrApprove,
+    /// Open the pull request shown in the PR description modal.
+    PrOpenInBrowser,
 }
 
 impl Modal {
@@ -868,7 +870,7 @@ impl Modal {
         };
 
         // Reserve a row at the bottom of the padded area for the action
-        // hints (c/a/j/k/esc). Body shrinks to make room.
+        // hints. Body shrinks to make room.
         let hint_height: u16 = 1;
         let body_area = Rect::new(
             padded.x,
@@ -887,6 +889,9 @@ impl Modal {
         let desc_style = Style::default().fg(t.ui.text_muted);
         let sep_style = Style::default().fg(t.ui.border_unfocused);
         let hint = Line::from(vec![
+            Span::styled("o", key_style),
+            Span::styled(" open in browser  ", desc_style),
+            Span::styled("│  ", sep_style),
             Span::styled("c", key_style),
             Span::styled(" comment  ", desc_style),
             Span::styled("│  ", sep_style),
@@ -1546,6 +1551,7 @@ impl Modal {
                     // closes this modal and opens the comment editor.
                     KeyCode::Char('c') => Some(ModalResult::PrComment),
                     KeyCode::Char('a') => Some(ModalResult::PrApprove),
+                    KeyCode::Char('o') => Some(ModalResult::PrOpenInBrowser),
                     KeyCode::Down | KeyCode::Char('j') => {
                         *scroll = (*scroll + 1).min(max_scroll);
                         None
