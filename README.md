@@ -110,14 +110,37 @@ or use `--no-watch` to disable automatic refresh. The selected change stays sele
 the picker also reflects the refreshed history. Historical review still reads
 commit contents, so unrelated working-copy edits are not included.
 
-In jj repositories, press `H` to show or hide the read-only history graph
-below the file explorer. It starts hidden.
-It highlights the change being reviewed; `@` independently marks the working
-copy. Range reviews label the base and tip, with `+` marking other included
-changes. The panel follows review navigation and refreshes, including changes
-outside the picker's recent list. Small terminals
-automatically give the space back to files. Use `b` to choose another revision;
-clicking or scrolling over the history does not change the review.
+#### How a jj change evolved
+
+Open a change with `lens @-` or `lens <change-id>` and press `E` to focus
+the Evolog panel below Files. The diff previews each version as you move.
+To walk forward from the beginning, press `g` once and then use `l`.
+
+| With Evolog focused | Action |
+| --- | --- |
+| `h` / `l` or `←` / `→` | Older / newer version |
+| `j` / `k` or `↓` / `↑` | Move down / up the timeline |
+| `g` / `gg` | Oldest / newest version |
+| `Tab` | Switch between step patch and full change |
+| `Enter` | Focus the selected patch |
+| `Esc` or `E` | Close Evolog and restore the original review |
+
+Once you press `Enter`, normal file and diff navigation applies. Use `h/l`
+to pan, `gg/G` to jump to the top or bottom, and `Tab` to toggle the sidebar.
+Press `E` or `Esc` to return to the timeline at the same version. You can
+also click a version or scroll over the timeline. Editing and annotations
+are available in the original review.
+
+The **step patch** compares a version with its predecessor on the same
+parent trees, so a pure rebase can show no changes. Description edits
+appear as `JJ-COMMIT-DESCRIPTION`. The **full change** compares the version
+with its parents. The mode stays active between versions.
+
+On short terminals the panel collapses and the version keys still work.
+The view shows the whole change, including files outside any `--file`
+filter. It follows the selected commit in stacked mode, the right endpoint
+of a range, or `@` in a working-copy review. The timeline stays fixed while
+you browse. Close and reopen it to see newly recorded versions.
 
 #### Stacked Diff Mode
 
@@ -199,6 +222,7 @@ in the annotation list.
 - `tab`: Toggle sidebar
 - `space`: Mark file as viewed
 - `e`: Open file in editor
+- `E`: Browse versions of the selected jj change
 - `y`: Copy selection, or the focused hunk with `filename:line` and three lines of diff context (filename only when there is no text hunk)
 - `i`: Annotate selection / hunk / file
 - `I`: View all annotations

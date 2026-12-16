@@ -103,6 +103,24 @@ pub fn get_new_content(filename: &str, mode: &DiffMode, backend: &dyn VcsBackend
     }
 }
 
+pub(super) fn file_diff(filename: String, old_content: String, new_content: String) -> FileDiff {
+    let status = if old_content.is_empty() && !new_content.is_empty() {
+        FileStatus::Added
+    } else if !old_content.is_empty() && new_content.is_empty() {
+        FileStatus::Deleted
+    } else {
+        FileStatus::Modified
+    };
+    let is_binary = is_binary_content(&old_content) || is_binary_content(&new_content);
+    FileDiff {
+        filename,
+        old_content,
+        new_content,
+        status,
+        is_binary,
+    }
+}
+
 pub fn load_file_diffs(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<FileDiff> {
     // jj represents uncommitted edits by snapshotting them into `@`. Refresh
     // before every load so both the initial view and watch-mode reloads see
@@ -115,21 +133,7 @@ pub fn load_file_diffs(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<F
         .map(|filename| {
             let old_content = get_old_content(&filename, &mode, backend);
             let new_content = get_new_content(&filename, &mode, backend);
-            let status = if old_content.is_empty() && !new_content.is_empty() {
-                FileStatus::Added
-            } else if !old_content.is_empty() && new_content.is_empty() {
-                FileStatus::Deleted
-            } else {
-                FileStatus::Modified
-            };
-            let is_binary = is_binary_content(&old_content) || is_binary_content(&new_content);
-            FileDiff {
-                filename,
-                old_content,
-                new_content,
-                status,
-                is_binary,
-            }
+            file_diff(filename, old_content, new_content)
         })
         .collect()
 }
@@ -162,22 +166,7 @@ pub fn load_single_commit_diffs(
                 .get_file_content_at_ref(commit_id, path)
                 .unwrap_or_default();
 
-            let status = if old_content.is_empty() && !new_content.is_empty() {
-                FileStatus::Added
-            } else if !old_content.is_empty() && new_content.is_empty() {
-                FileStatus::Deleted
-            } else {
-                FileStatus::Modified
-            };
-
-            let is_binary = is_binary_content(&old_content) || is_binary_content(&new_content);
-            FileDiff {
-                filename,
-                old_content,
-                new_content,
-                status,
-                is_binary,
-            }
+            file_diff(filename, old_content, new_content)
         })
         .collect()
 }

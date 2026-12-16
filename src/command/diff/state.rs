@@ -179,9 +179,8 @@ fn build_sidebar_visible_indices(
 }
 
 pub struct AppState {
-    pub history: Option<super::history::History>,
-    pub history_dirty: bool,
-    pub show_history: bool,
+    pub is_jj: bool,
+    pub evolution: Option<Box<super::evolution::Evolution>>,
     pub file_diffs: Vec<FileDiff>,
     pub sidebar_items: Vec<SidebarItem>,
     pub sidebar_visible: Vec<usize>,
@@ -330,9 +329,11 @@ fn compute_total_line_stats(file_diffs: &[FileDiff]) -> (usize, usize) {
 }
 
 impl AppState {
-    /// In-memory-store constructor; kept for tests. Production code uses
-    /// `with_store` to inject a persistent backend.
-    #[allow(dead_code)]
+    pub fn has_header(&self) -> bool {
+        self.stacked_mode || self.evolution.is_some()
+    }
+
+    /// Historical patches and tests use an isolated in-memory store.
     pub fn new(file_diffs: Vec<FileDiff>, focus_file: Option<&str>) -> Self {
         Self::with_store(file_diffs, focus_file, Box::new(InMemoryStore::new()))
     }
@@ -382,9 +383,8 @@ impl AppState {
         };
 
         let mut state = Self {
-            history: None,
-            history_dirty: true,
-            show_history: false,
+            is_jj: false,
+            evolution: None,
             file_diffs,
             sidebar_items,
             sidebar_visible,
@@ -1329,7 +1329,6 @@ impl AppState {
     /// Reload file diffs, optionally unmarking changed files from viewed set.
     /// Preserves scroll position and current file when possible.
     pub fn reload(&mut self, file_diffs: Vec<FileDiff>, changed_files: Option<&HashSet<String>>) {
-        self.history_dirty = true;
         // Store current state to preserve
         let old_filename = self
             .file_diffs

@@ -18,8 +18,9 @@ use ratatui::prelude::*;
 use super::annotation::{AnnotationEditor, AnnotationEditorResult};
 use super::annotation_store::{AnnotationStore, InMemoryStore, ReviewContext, SqliteStore};
 use super::coordinates::{extract_selected_text, PanelLayout};
+use super::evolution::Evolution;
 use super::highlight;
-use super::history::{revision_graph_row, History};
+use super::history::revision_graph_row;
 use super::loader::{get_current_branch, load_file_diffs, load_single_commit_diffs};
 use super::pr_comment_editor::{PrCommentEditor, PrCommentEditorResult, PrCommentIntent};
 use super::render::{
@@ -146,11 +147,11 @@ fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize) {
 fn file_sidebar_height(state: &AppState, terminal_height: u16) -> usize {
     let content = Rect::new(
         0,
-        u16::from(state.stacked_mode),
+        u16::from(state.has_header()),
         0,
-        terminal_height.saturating_sub(1 + u16::from(state.stacked_mode)),
+        terminal_height.saturating_sub(1 + u16::from(state.has_header())),
     );
-    super::history::split_sidebar(content, state.history.is_some() && state.show_history)
+    super::history::split_sidebar(content, state.evolution.is_some())
         .0
         .height
         .saturating_sub(2) as usize
@@ -1325,6 +1326,7 @@ fn run_app_internal(
         None
     };
 
+    state.is_jj = backend.kind() == VcsKind::Jj;
     let mut active_modal: Option<Modal> = None;
     let mut annotation_editor: Option<AnnotationEditor> = None;
     let mut pr_comment_editor: Option<PrCommentEditor> = None;
@@ -1380,16 +1382,6 @@ fn run_app_internal(
             state.reload(file_diffs, changed_files.as_ref());
         }
 
-        if state.history_dirty && backend.kind() == VcsKind::Jj {
-            state.history = Some(History::load(
-                backend,
-                state
-                    .current_commit()
-                    .map(|commit| commit.commit_id.as_str()),
-                state.diff_reference.as_deref(),
-            ));
-            state.history_dirty = false;
-        }
         let sidebar_height = file_sidebar_height(&state, terminal.size()?.height);
         if last_sidebar_height != Some(sidebar_height) {
             ensure_sidebar_visible(&mut state, sidebar_height);
@@ -1399,12 +1391,12 @@ fn run_app_internal(
         if state.file_diffs.is_empty() {
             terminal.draw(|frame| {
                 render_empty_state(frame, options.watch, &state);
-                if state.show_sidebar && state.history.is_some() {
+                if state.show_sidebar && state.is_jj {
                     super::history::render_junctions(
                         frame,
                         super::types::sidebar_width(&state.sidebar_items, frame.area().width),
-                        state.stacked_mode,
-                        state.show_history,
+                        state.has_header(),
+                        state.evolution.is_some(),
                     );
                 }
 
@@ -1463,7 +1455,7 @@ fn run_app_internal(
                     state.scroll,
                     state.sub_scroll,
                     state.h_scroll,
-                    options.watch,
+                    options.watch && state.evolution.is_none(),
                     state.show_sidebar,
                     state.focused_panel,
                     state.sidebar_selected,
@@ -1497,7 +1489,10 @@ fn run_app_internal(
                     viewed_hunks_for_file,
                     state.total_added,
                     state.total_removed,
-                    Some(annotation_source_label_owned.as_str()),
+                    state
+                        .evolution
+                        .is_none()
+                        .then_some(annotation_source_label_owned.as_str()),
                     annotation_source_error_owned.as_deref(),
                     if state.show_annotations {
                         state.annotation_select.as_ref()
@@ -1505,14 +1500,15 @@ fn run_app_internal(
                         None
                     },
                     loading_message_owned.as_deref(),
-                    state.history.as_ref().filter(|_| state.show_history),
+                    state.evolution.as_deref(),
+                    state.is_jj,
                 );
-                if state.show_sidebar && state.history.is_some() {
+                if state.show_sidebar && state.is_jj {
                     super::history::render_junctions(
                         frame,
                         super::types::sidebar_width(&state.sidebar_items, frame.area().width),
-                        state.stacked_mode,
-                        state.show_history,
+                        state.has_header(),
+                        state.evolution.is_some(),
                     );
                 }
                 row_offset.set(offset);
@@ -1528,7 +1524,7 @@ fn run_app_internal(
                 {
                     let t = theme::get();
                     let term = frame.area();
-                    let header_h: u16 = if state.stacked_mode { 1 } else { 0 };
+                    let header_h: u16 = u16::from(state.has_header());
                     let sidebar_w: u16 = if state.show_sidebar {
                         super::types::sidebar_width(&state.sidebar_items, term.width)
                     } else {
@@ -1770,6 +1766,11 @@ fn run_app_internal(
             {
                 pending_events.push_front(app_event);
                 break;
+            }
+            // Keep the timeline pinned and catch up the original review on exit.
+            if let (Some(view), AppEvent::Watch(_)) = (&mut state.evolution, &app_event) {
+                view.refresh_pending = true;
+                continue;
             }
             let current_event = match app_event {
                 AppEvent::Watch(WatchEvent::Files { changed_files }) => {
@@ -2250,7 +2251,7 @@ fn run_app_internal(
                 Event::Mouse(mouse) if active_modal.is_none() => {
                     let term_size = terminal.size()?;
                     let footer_height = 1u16;
-                    let header_height = if state.stacked_mode { 1u16 } else { 0u16 };
+                    let header_height = u16::from(state.has_header());
                     let sidebar_width = if state.show_sidebar {
                         super::types::sidebar_width(&state.sidebar_items, term_size.width)
                     } else {
@@ -2265,11 +2266,22 @@ fn run_app_internal(
                             .height
                             .saturating_sub(header_height + footer_height),
                     );
-                    let (files_area, history_area) = super::history::split_sidebar(
-                        content_area,
-                        state.history.is_some() && state.show_history,
-                    );
+                    let (files_area, history_area) =
+                        super::history::split_sidebar(content_area, state.evolution.is_some());
                     if history_area.contains(Position::new(mouse.column, mouse.row)) {
+                        if let Some((index, full)) = state
+                            .evolution
+                            .as_ref()
+                            .and_then(|view| view.mouse_target(history_area, mouse))
+                        {
+                            state.focused_panel = FocusedPanel::Evolog;
+                            state.pending_key = PendingKey::None;
+                            if let Err(error) = Evolution::select(&mut state, index, full, backend)
+                            {
+                                active_modal = Some(Modal::info("Evolog unavailable", error));
+                            }
+                            last_sidebar_height = None;
+                        }
                         continue;
                     }
 
@@ -2602,6 +2614,17 @@ fn run_app_internal(
                         // Stay in annotation-select mode; swallow the key.
                         continue;
                     }
+                    match Evolution::handle_key(&mut state, key, backend) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            last_sidebar_height = None;
+                            continue;
+                        }
+                        Err(error) => {
+                            active_modal = Some(Modal::info("Evolog unavailable", error));
+                            continue;
+                        }
+                    }
                     match key.code {
                         KeyCode::Esc if state.annotation_select.is_some() => {
                             // Annotation-select mode: Esc exits the mode and
@@ -2623,6 +2646,29 @@ fn run_app_internal(
                         {
                             state.search_state.clear();
                             state.mark_search_dirty();
+                        }
+                        KeyCode::Char('E' | 'q') | KeyCode::Esc if state.evolution.is_some() => {
+                            if Evolution::close(&mut state) {
+                                state.reload_annotations();
+                                if let Err(error) = refresh_review(&mut state, backend) {
+                                    active_modal = Some(Modal::info("Refresh failed", error));
+                                }
+                            }
+                            last_sidebar_height = None;
+                        }
+                        KeyCode::Char('E') if state.is_jj => {
+                            if let Err(error) = Evolution::open(&mut state, backend) {
+                                active_modal = Some(Modal::info("Evolog unavailable", error));
+                            }
+                            last_sidebar_height = None;
+                        }
+                        KeyCode::Char('i' | 'I' | 'P' | 'e' | 'b' | 'r')
+                            if state.evolution.is_some() =>
+                        {
+                            active_modal = Some(Modal::info(
+                                "Read-only version",
+                                "Close Evolog before using this action.",
+                            ));
                         }
                         KeyCode::Char('q') | KeyCode::Esc => break 'main,
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -3352,9 +3398,6 @@ fn run_app_internal(
                                 active_modal = Some(Modal::info("Refresh failed", error));
                             }
                         }
-                        KeyCode::Char('H') if state.history.is_some() => {
-                            state.show_history = !state.show_history;
-                        }
                         KeyCode::Char('b') => {
                             // jj gets a picker: change ids aren't memorable, so
                             // typing one blind is hopeless. Git keeps the prompt.
@@ -3538,8 +3581,12 @@ fn run_app_internal(
                                                 description: "Toggle sidebar",
                                             },
                                             KeyBind {
-                                                key: "H",
-                                                description: "Toggle jj history",
+                                                key: "h/l · g/gg",
+                                                description: "Evolog: older/newer · oldest/newest",
+                                            },
+                                            KeyBind {
+                                                key: "E",
+                                                description: "Focus jj Evolog (Enter inspects patch)",
                                             },
                                             KeyBind {
                                                 key: "1 / 2",

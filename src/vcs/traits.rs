@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use super::github::JjPrLookup;
-use super::types::{RevisionSummary, StackedCommitInfo, VcsError};
+use super::types::{EvolutionEntry, EvolutionFile, RevisionSummary, StackedCommitInfo, VcsError};
 
 /// Which VCS backend is in use. The staging-area code paths
 /// (`--cached` / `--staged`) are git-only and need to branch on this.
@@ -59,13 +59,17 @@ pub trait VcsBackend {
         Err(VcsError::Unsupported("revision listing is jj-only".into()))
     }
 
-    /// Graph context around resolved review targets, including older changes
-    /// outside the revision picker's recent list.
-    fn list_history_revisions(
+    fn evolution(&self, _commit: &str) -> Result<Vec<EvolutionEntry>, VcsError> {
+        Err(VcsError::Unsupported("evolog is jj-only".into()))
+    }
+
+    /// Compare this version with its predecessor, or its parents in full mode.
+    fn evolution_files(
         &self,
-        _targets: &[String],
-    ) -> Result<Vec<RevisionSummary>, VcsError> {
-        Err(VcsError::Unsupported("history is jj-only".into()))
+        _entry: &EvolutionEntry,
+        _full: bool,
+    ) -> Result<Vec<EvolutionFile>, VcsError> {
+        Err(VcsError::Unsupported("evolog is jj-only".into()))
     }
 
     /// Resolve a user-supplied reference (commit-ish, branch, tag, revset)

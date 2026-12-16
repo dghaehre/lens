@@ -681,13 +681,17 @@ pub fn render_empty_state(
     let ref_input = &state.ref_input;
     let area = frame.area();
     let mut body = Rect {
-        y: area.y + u16::from(state.stacked_mode),
+        y: area.y + u16::from(state.has_header()),
         height: area
             .height
-            .saturating_sub(1 + u16::from(state.stacked_mode)),
+            .saturating_sub(1 + u16::from(state.has_header())),
         ..area
     };
-    if state.stacked_mode && area.height > 0 {
+    if let Some(view) = &state.evolution {
+        if area.height > 0 {
+            view.render_header(frame, Rect { height: 1, ..area }, state.focused_panel);
+        }
+    } else if state.stacked_mode && area.height > 0 {
         render_stacked_header(
             frame,
             Rect { height: 1, ..area },
@@ -696,11 +700,11 @@ pub fn render_empty_state(
             state.stacked_commits.len(),
         );
     }
-    if state.show_sidebar && state.history.is_some() {
+    if state.show_sidebar && state.is_jj {
         let width = super::super::types::sidebar_width(&state.sidebar_items, area.width);
         let sidebar = Rect { width, ..body };
-        let history = state.history.as_ref().filter(|_| state.show_history);
-        let (files, log) = super::super::history::split_sidebar(sidebar, history.is_some());
+        let evolution = state.evolution.as_deref();
+        let (files, log) = super::super::history::split_sidebar(sidebar, evolution.is_some());
         render_sidebar(
             frame,
             files,
@@ -717,8 +721,8 @@ pub fn render_empty_state(
             0,
             0,
         );
-        if let Some(history) = history {
-            super::super::history::render_history(frame, log, history);
+        if let Some(view) = evolution {
+            view.render_sidebar(frame, log, state.focused_panel);
         }
         body.x += width;
         body.width = body.width.saturating_sub(width);
@@ -741,8 +745,13 @@ pub fn render_empty_state(
     } else {
         ""
     };
-    let msg = Paragraph::new(format!("No changes detected.{}", watch_hint))
-        .block(Block::default().title(" Review ").borders(Borders::ALL));
+    let message = match &state.evolution {
+        Some(view) => view.empty_message().to_owned(),
+        None if state.is_jj => format!("No changes detected.{watch_hint}  E evolog"),
+        None => format!("No changes detected.{watch_hint}"),
+    };
+    let msg =
+        Paragraph::new(message).block(Block::default().title(" Review ").borders(Borders::ALL));
     frame.render_widget(msg, msg_area);
 
     if let Some(footer_area) = footer_area {
@@ -752,6 +761,7 @@ pub fn render_empty_state(
             frame,
             footer_area,
             FooterData {
+                evolog_available: state.is_jj,
                 filename: "",
                 commit_ref: "",
                 watching,
@@ -1525,14 +1535,15 @@ pub fn render_diff(
     annotation_source_error: Option<&str>,
     selected_annotation_id: Option<&AnnotationId>,
     loading_message: Option<&str>,
-    history: Option<&super::super::history::History>,
+    evolution: Option<&super::super::evolution::Evolution>,
+    is_jj: bool,
 ) -> (usize, Vec<(usize, usize)>, usize, HashMap<usize, usize>) {
     let area = frame.area();
     let t = theme::get();
     let bg = t.ui.bg;
 
     // Layout: header (if stacked) + main content + footer
-    let (content_area, footer_area) = if stacked_mode {
+    let (content_area, footer_area) = if stacked_mode || evolution.is_some() {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -1542,14 +1553,17 @@ pub fn render_diff(
             ])
             .split(area);
 
-        // Render stacked header
-        render_stacked_header(
-            frame,
-            chunks[0],
-            stacked_commit,
-            stacked_index,
-            stacked_total,
-        );
+        if let Some(view) = evolution {
+            view.render_header(frame, chunks[0], focused_panel);
+        } else {
+            render_stacked_header(
+                frame,
+                chunks[0],
+                stacked_commit,
+                stacked_index,
+                stacked_total,
+            );
+        }
 
         (chunks[1], chunks[2])
     } else {
@@ -1568,7 +1582,7 @@ pub fn render_diff(
             .split(content_area);
 
         let (files_area, history_area) =
-            super::super::history::split_sidebar(main_chunks[0], history.is_some());
+            super::super::history::split_sidebar(main_chunks[0], evolution.is_some());
         render_sidebar(
             frame,
             files_area,
@@ -1585,8 +1599,8 @@ pub fn render_diff(
             total_added,
             total_removed,
         );
-        if let Some(history) = history {
-            super::super::history::render_history(frame, history_area, history);
+        if let Some(view) = evolution {
+            view.render_sidebar(frame, history_area, focused_panel);
         }
 
         main_chunks[1]
@@ -1621,6 +1635,7 @@ pub fn render_diff(
             frame,
             footer_area,
             FooterData {
+                evolog_available: is_jj && evolution.is_none(),
                 filename: &diff.filename,
                 commit_ref,
                 watching,
@@ -2822,6 +2837,7 @@ pub fn render_diff(
         frame,
         footer_area,
         FooterData {
+            evolog_available: is_jj && evolution.is_none(),
             filename: &diff.filename,
             commit_ref,
             watching,

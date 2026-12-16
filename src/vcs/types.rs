@@ -22,6 +22,24 @@ pub enum VcsError {
     Other(String),
 }
 
+/// One immutable version returned by jj evolog, newest first.
+#[derive(Debug)]
+pub struct EvolutionEntry {
+    pub predecessors: Vec<String>,
+    pub commit_id: String,
+    pub change_id: String,
+    pub timestamp: String,
+    pub operation: String,
+    pub summary: String,
+}
+
+/// File contents from two immutable trees in an evolution comparison.
+pub struct EvolutionFile {
+    pub filename: String,
+    pub before: String,
+    pub after: String,
+}
+
 /// Lightweight commit info for stacked diff navigation.
 /// Unlike CommitInfo, this doesn't include the full diff content.
 #[derive(Clone, Debug)]

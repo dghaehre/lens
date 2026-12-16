@@ -34,7 +34,7 @@ use pollster::FutureExt as _;
 
 use super::github::{github_repo_from_remote, JjPrCommit, JjPrLookup};
 use super::traits::{VcsBackend, VcsKind};
-use super::types::{RevisionSummary, StackedCommitInfo, VcsError};
+use super::types::{EvolutionEntry, EvolutionFile, RevisionSummary, StackedCommitInfo, VcsError};
 
 const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -512,6 +512,97 @@ impl VcsBackend for JjBackend {
         Ok(())
     }
 
+    fn evolution(&self, commit: &str) -> Result<Vec<EvolutionEntry>, VcsError> {
+        // Only request the fields we display. Summary and operation may contain tabs.
+        const TEMPLATE: &str = r#"commit.commit_id() ++ "\0" ++ commit.change_id().short(12) ++ "\0" ++
+            commit.committer().timestamp().format("%F %T") ++ "\0" ++
+            predecessors.map(|p| p.commit_id()).join(",") ++ "\0" ++
+            if(operation, operation.description().first_line(), "") ++ "\0" ++
+            commit.description().first_line() ++ "\n""#;
+        let output = Command::new("jj")
+            .current_dir(self.workspace.workspace_root())
+            .args(["--ignore-working-copy", "--no-pager", "--color", "never"])
+            .args(["evolog", "-G", "-T", TEMPLATE, "-r", commit])
+            .output()?;
+        if !output.status.success() {
+            return Err(VcsError::Other(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| {
+                let fields: Vec<_> = line.splitn(6, '\0').collect();
+                let [id, change, timestamp, predecessors, operation, summary] = fields.as_slice()
+                else {
+                    return Err(VcsError::Other("Unexpected jj evolog entry".into()));
+                };
+                Ok(EvolutionEntry {
+                    commit_id: id.to_string(),
+                    change_id: change.to_string(),
+                    timestamp: timestamp.to_string(),
+                    predecessors: predecessors
+                        .split_terminator(',')
+                        .map(String::from)
+                        .collect(),
+                    operation: operation.to_string(),
+                    summary: summary.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn evolution_files(
+        &self,
+        entry: &EvolutionEntry,
+        full: bool,
+    ) -> Result<Vec<EvolutionFile>, VcsError> {
+        let repo = self.repo_snapshot()?;
+        // Read exact IDs directly from the store. Old versions can be hidden
+        // from revset resolution after a rewrite.
+        let read = |id: &str| {
+            let id = jj_lib::backend::CommitId::try_from_hex(id)
+                .ok_or_else(|| VcsError::InvalidRef(id.into()))?;
+            repo.store()
+                .get_commit(&id)
+                .map_err(|e| VcsError::Other(e.to_string()))
+        };
+        let version = read(&entry.commit_id)?;
+        let mut files = Vec::new();
+        let before = if full || entry.predecessors.is_empty() {
+            version.parent_tree(repo.as_ref()).block_on()
+        } else {
+            let previous = entry
+                .predecessors
+                .iter()
+                .map(|id| read(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let [old] = previous.as_slice() {
+                if old.description() != version.description() {
+                    files.push(EvolutionFile {
+                        filename: "JJ-COMMIT-DESCRIPTION".into(),
+                        before: old.description().into(),
+                        after: version.description().into(),
+                    });
+                }
+            }
+            // Like jj evolog -p, move the previous patch onto this version's
+            // parents so that a rebase does not include unrelated edits.
+            jj_lib::rewrite::rebase_to_dest_parent(repo.as_ref(), &previous, &version).block_on()
+        }
+        .map_err(|e| VcsError::Other(e.to_string()))?;
+        let after = version.tree();
+        for filename in Self::diff_tree_paths(&before, &after)? {
+            let path = Path::new(&filename);
+            files.push(EvolutionFile {
+                before: self.read_file_from_tree(&before, path)?,
+                after: self.read_file_from_tree(&after, path)?,
+                filename,
+            });
+        }
+        Ok(files)
+    }
+
     fn kind(&self) -> VcsKind {
         VcsKind::Jj
     }
@@ -615,16 +706,6 @@ impl VcsBackend for JjBackend {
     fn list_revisions(&self, limit: usize) -> Result<Vec<RevisionSummary>, VcsError> {
         self.revision_summaries(PICKER_REVSET, limit)
             .or_else(|_| self.revision_summaries(PICKER_REVSET_FALLBACK, limit))
-    }
-
-    fn list_history_revisions(&self, targets: &[String]) -> Result<Vec<RevisionSummary>, VcsError> {
-        // Targets are resolved commit IDs, so even a review far outside the
-        // normal picker window remains present in this bounded neighborhood.
-        let targets = targets.join(" | ");
-        self.revision_summaries(
-            &format!("latest(({PICKER_REVSET}), 50) | ancestors(({targets}), 12) | descendants(({targets}), 2)"),
-            usize::MAX,
-        )
     }
 
     fn resolve_ref(&self, reference: &str) -> Result<String, VcsError> {
@@ -838,6 +919,49 @@ mod tests {
         // After commit, @ is a new empty change. Add an unstaged edit:
         std::fs::write(path.join("a.txt"), "hello\nworld\n").unwrap();
         dir
+    }
+
+    #[test]
+    fn evolution_follows_hidden_edits_and_excludes_rebased_parent_changes() {
+        if !jj_available() {
+            return;
+        }
+        let dir = setup_pure_jj_repo();
+        let path = dir.path();
+        run_jj(path, &["describe", "-m", "feature Ω"]);
+        run_jj(path, &["bookmark", "create", "feature"]);
+        let backend = JjBackend::new(path).unwrap();
+        let first = backend.resolve_ref("@").unwrap();
+        std::fs::write(path.join("a.txt"), "hello\nupdated\n").unwrap();
+        run_jj(path, &["status"]);
+        backend.refresh().unwrap();
+        let second = backend.resolve_ref("@").unwrap();
+        run_jj(path, &["new", "@-"]);
+        std::fs::write(path.join("unrelated.txt"), "new parent\n").unwrap();
+        run_jj(path, &["rebase", "-r", "feature", "-d", "@"]);
+        backend.refresh().unwrap();
+        let tip = backend.resolve_ref("feature").unwrap();
+        assert_ne!(tip, second);
+        std::fs::write(path.join("a.txt"), "uncommitted\n").unwrap();
+        let entries = backend.evolution(&tip).unwrap();
+        assert_eq!(entries[0].commit_id, tip);
+        assert_eq!(entries[0].summary, "feature Ω");
+        assert_eq!(entries[0].predecessors, std::slice::from_ref(&second));
+        assert_eq!(entries[1].commit_id, second);
+        assert_eq!(entries[2].commit_id, first);
+        assert!(backend
+            .evolution_files(&entries[0], false)
+            .unwrap()
+            .is_empty());
+        let patch = backend.evolution_files(&entries[1], false).unwrap();
+        assert_eq!(patch.len(), 1);
+        assert_eq!(patch[0].filename, "a.txt");
+        assert_eq!(patch[0].before, "hello\nworld\n");
+        assert_eq!(patch[0].after, "hello\nupdated\n");
+        let full = backend.evolution_files(&entries[2], true).unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].before, "hello\n");
+        assert_eq!(full[0].after, "hello\nworld\n");
     }
 
     #[test]

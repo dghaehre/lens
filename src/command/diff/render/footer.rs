@@ -7,6 +7,7 @@ use crate::command::diff::state::RefInputState;
 use crate::command::diff::theme;
 
 pub struct FooterData<'a> {
+    pub evolog_available: bool,
     pub filename: &'a str,
     pub commit_ref: &'a str,
     pub watching: bool,
@@ -311,7 +312,14 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
                     },
                     Style::default().fg(t.ui.text_muted).bg(bg),
                 ),
-                Span::styled(" ? help ", Style::default().fg(t.ui.text_muted).bg(bg)),
+                Span::styled(
+                    if data.evolog_available {
+                        " E evolog   ? help "
+                    } else {
+                        " ? help "
+                    },
+                    Style::default().fg(t.ui.text_muted).bg(bg),
+                ),
             ]
         };
 
