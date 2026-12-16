@@ -1,8 +1,6 @@
 //! jj-lib backed VCS adapter.
 //!
-//! Pin: `jj-lib = "=0.46.0"`. jj-lib is `0.x` and rearranges types across minor
-//! versions — keep all jj-lib usage in this module so a bump is a one-file
-//! diff. See `/Users/dghaehre/.claude/plans/purring-cuddling-planet.md`.
+//! Keep jj-lib usage in this module so changes to its API are isolated.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +12,7 @@ use futures::TryStreamExt as _;
 use jj_lib::commit::Commit;
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
 use jj_lib::default_backend_factories::{
-    default_backend_factories, default_working_copy_factories,
+    default_backend_factories, default_working_copy_factories, default_workspace_loader_factory,
 };
 use jj_lib::fileset::FilesetAliasesMap;
 use jj_lib::matchers::EverythingMatcher;
@@ -121,7 +119,7 @@ impl JjBackend {
                     author: commit.author().email.clone(),
                     timestamp,
                     unique_prefix_len,
-                    is_empty: commit.is_empty(repo.as_ref()).block_on().unwrap_or(false),
+                    is_empty: commit.is_empty(repo.index()).block_on().unwrap_or(false),
                     is_immutable: immutable.contains(&commit.id().hex()),
                     commit_id: commit.id().hex(),
                     parent_ids: commit.parent_ids().iter().map(|id| id.hex()).collect(),
@@ -134,8 +132,7 @@ impl JjBackend {
             .collect())
     }
 
-    /// Open a jj workspace at or above `path` (the underlying `Workspace::load`
-    /// walks upward to find `.jj/`).
+    /// Open a jj workspace at its root.
     pub fn new(path: &Path) -> Result<Self, VcsError> {
         let mut config = StackedConfig::with_defaults();
         config.add_layer(
@@ -145,19 +142,21 @@ impl JjBackend {
         let settings = UserSettings::from_config_and_home_dir(config, dirs::home_dir())
             .map_err(|e| VcsError::Other(format!("jj settings: {e}")))?;
 
-        let workspace = Workspace::load(
-            &settings,
-            path,
-            &default_backend_factories(),
-            &default_working_copy_factories(),
-        )
-        .map_err(|e| match e {
-            WorkspaceLoadError::NoWorkspaceHere(_) => VcsError::NotARepository,
-            other => VcsError::Other(format!("jj workspace: {other}")),
-        })?;
+        let workspace = default_workspace_loader_factory()
+            .create(path)
+            .and_then(|loader| {
+                loader.load(
+                    &settings,
+                    &default_backend_factories(),
+                    &default_working_copy_factories(),
+                )
+            })
+            .map_err(|e| match e {
+                WorkspaceLoadError::NoWorkspaceHere(_) => VcsError::NotARepository,
+                other => VcsError::Other(format!("jj workspace: {other}")),
+            })?;
 
         let repo = workspace
-            .repo_loader()
             .load_at_head()
             .block_on()
             .map_err(|e| VcsError::Other(format!("jj repo load: {e}")))?;
@@ -251,7 +250,6 @@ impl JjBackend {
     /// Load the latest repository view after snapshotting the working copy.
     fn load_latest_repo(&self) -> Result<Arc<ReadonlyRepo>, VcsError> {
         self.workspace
-            .repo_loader()
             .load_at_head()
             .block_on()
             .map_err(|e| VcsError::Other(format!("jj repo reload: {e}")))
@@ -328,7 +326,7 @@ impl JjBackend {
             aliases_map: &self.aliases,
             local_variables: Default::default(),
             user_email: self.settings.user_email(),
-            date_pattern_context: chrono::Local::now().into(),
+            current_time: jiff::ZonedDateTime::now(),
             default_ignored_remote: Some(RemoteName::new("git")),
             fileset_aliases_map: &self.fileset_aliases,
             extensions: &self.extensions,
@@ -355,6 +353,7 @@ impl JjBackend {
             .with_id_prefix_context(&prefix_context);
         let resolved = user_expr
             .resolve_user_expression(repo.as_ref(), &resolver)
+            .block_on()
             .map_err(|e| VcsError::InvalidRef(format!("{}: {e}", revset_str)))?;
         let revset = resolved
             .evaluate()
@@ -398,7 +397,7 @@ impl JjBackend {
         from_tree: &jj_lib::merged_tree::MergedTree,
         to_tree: &jj_lib::merged_tree::MergedTree,
     ) -> Result<Vec<String>, VcsError> {
-        let mut stream = from_tree.diff_stream(to_tree, &EverythingMatcher);
+        let mut stream = from_tree.diff(to_tree, &EverythingMatcher);
         let mut paths = Vec::new();
         while let Some(entry) = stream.next().block_on() {
             paths.push(entry.path.as_internal_file_string().to_string());
@@ -448,7 +447,9 @@ impl JjBackend {
                 let options = ConflictMaterializeOptions {
                     marker_style: ConflictMarkerStyle::Diff,
                     marker_len: None,
-                    merge: jj_lib::tree_merge::MergeOptions::from_settings(&self.settings)
+                    merge: self
+                        .settings
+                        .merge_options()
                         .map_err(|e| VcsError::Other(e.to_string()))?,
                 };
                 materialize_merge_result_to_bytes(&conflict.contents, &conflict.labels, &options)
@@ -687,7 +688,7 @@ impl VcsBackend for JjBackend {
         let mut commits = vec![candidate(&head)];
         if working_copy
             && commits[0].bookmarks.is_empty()
-            && head.is_empty(repo.as_ref()).block_on().unwrap_or(false)
+            && head.is_empty(repo.index()).block_on().unwrap_or(false)
         {
             if let [parent] = head.parent_ids() {
                 let parent = repo
@@ -737,7 +738,7 @@ impl VcsBackend for JjBackend {
         let commit = self.resolve_single_commit(r)?;
         let repo = self.repo_snapshot()?;
         let parent = commit
-            .parent_tree(repo.as_ref())
+            .parent_tree(repo.index())
             .block_on()
             .map_err(|e| VcsError::Other(format!("merge parent trees: {e}")))?;
         Self::diff_tree_paths(&parent, &commit.tree())
@@ -747,7 +748,7 @@ impl VcsBackend for JjBackend {
         let commit = self.resolve_single_commit(reference)?;
         let repo = self.repo_snapshot()?;
         let tree = commit
-            .parent_tree(repo.as_ref())
+            .parent_tree(repo.index())
             .block_on()
             .map_err(|e| VcsError::Other(format!("merge parent trees: {e}")))?;
         self.read_file_from_tree(&tree, path)

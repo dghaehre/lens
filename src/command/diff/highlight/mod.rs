@@ -242,6 +242,7 @@ mod tests {
         );
         assert!(extensions.contains(&"py"), "Python config should be loaded");
         assert!(extensions.contains(&"go"), "Go config should be loaded");
+        assert!(extensions.contains(&"cs"), "C# config should be loaded");
         assert!(extensions.contains(&"json"), "JSON config should be loaded");
         assert!(extensions.contains(&"ex"), "Elixir config should be loaded");
         assert!(

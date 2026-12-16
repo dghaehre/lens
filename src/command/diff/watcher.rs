@@ -1,9 +1,11 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use notify_debouncer_mini::{new_debouncer, DebouncedEventKind};
+use notify_debouncer_mini::{
+    new_debouncer, DebounceEventResult, DebouncedEventBatch, DebouncedEventKind,
+};
 
 /// Event emitted by the file-system watcher.
 ///
@@ -14,7 +16,7 @@ use notify_debouncer_mini::{new_debouncer, DebouncedEventKind};
 pub enum WatchEvent {
     /// Source files changed under the working directory.
     Files { changed_files: HashSet<String> },
-    /// A jj operation was published (including rewrites of historical changes).
+    /// A jj operation was published or the watcher requested a full rescan.
     Repository,
     /// The annotation SQLite database changed (e.g., another `lens annotation`
     /// process wrote to it).
@@ -38,15 +40,14 @@ fn setup_watcher_in(
 ) -> Option<Receiver<WatchEvent>> {
     let (tx, rx) = mpsc::channel();
 
-    // Get current directory for making paths relative
-    let cwd = root.canonicalize().ok();
-    let db_path_owned: Option<PathBuf> = db_path.map(|p| p.to_path_buf());
-    let db_dir: Option<PathBuf> = db_path_owned
-        .as_ref()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let vcs_state_dir = vcs_state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| vcs_state_dir.to_path_buf());
+    // Register canonical paths so notify reports events with the same prefixes
+    // used to filter repository metadata and identify relative source paths.
+    let canonicalize = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let cwd = canonicalize(root);
+    let watch_root = cwd.clone();
+    let db_path_owned = db_path.map(Path::to_path_buf);
+    let db_dir = db_path.and_then(Path::parent).map(canonicalize);
+    let vcs_state_dir = canonicalize(vcs_state_dir);
     let jj_heads = vcs_state_dir.join("repo/op_heads/heads");
     let jj_heads_watch = jj_heads.clone();
     let colocated_git_dir = (vcs_state_dir.file_name().is_some_and(|name| name == ".jj"))
@@ -55,8 +56,14 @@ fn setup_watcher_in(
 
     let mut debouncer = new_debouncer(
         Duration::from_millis(500),
-        move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-            if let Ok(events) = res {
+        move |res: DebounceEventResult| {
+            if let Ok(DebouncedEventBatch::Rescan) = res {
+                let _ = tx.send(WatchEvent::Repository);
+                if db_path_owned.is_some() {
+                    let _ = tx.send(WatchEvent::AnnotationDb);
+                }
+            }
+            if let Ok(DebouncedEventBatch::Events(events)) = res {
                 let mut changed_files = HashSet::new();
                 let mut db_changed = false;
                 let mut repo_changed = false;
@@ -96,16 +103,11 @@ fn setup_watcher_in(
 
                     // Normalize path to be relative from current directory
                     // This matches the format used in file_diffs.filename (e.g., "src/foo.rs")
-                    let path_str = if let Some(ref cwd) = cwd {
-                        event
-                            .path
-                            .strip_prefix(cwd)
-                            .unwrap_or(&event.path)
-                            .to_string_lossy()
-                            .to_string()
-                    } else {
-                        event.path.to_string_lossy().to_string()
-                    };
+                    let path_str = event
+                        .path
+                        .strip_prefix(&cwd)
+                        .unwrap_or(&event.path)
+                        .to_string_lossy();
                     // Also strip leading "./" if present
                     let normalized = path_str.strip_prefix("./").unwrap_or(&path_str);
                     changed_files.insert(normalized.to_string());
@@ -126,7 +128,7 @@ fn setup_watcher_in(
 
     debouncer
         .watcher()
-        .watch(root, notify::RecursiveMode::Recursive)
+        .watch(&watch_root, notify::RecursiveMode::Recursive)
         .ok()?;
 
     // Also explicitly watch the directory holding lens.db (usually `.git/`)

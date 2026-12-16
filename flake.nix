@@ -37,6 +37,8 @@
             version = manifest.version;
 
             cargoLock.lockFile = ./Cargo.lock;
+            # Cargo.toml selects vendored libgit2, OpenSSL, and SQLite.
+            dontCargoUseSystemLibs = true;
 
             src = pkgs.lib.cleanSource ./.;
 

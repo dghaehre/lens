@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use notify_debouncer_mini::{new_debouncer, DebouncedEventKind};
+use notify_debouncer_mini::{
+    new_debouncer, DebounceEventResult, DebouncedEventBatch, DebouncedEventKind,
+};
 use serde_json::{json, Value};
 
 use crate::command::diff::annotation_store::{
@@ -273,16 +275,17 @@ fn watch(db_path: &Path, args: AnnotationWatchArgs) -> Result<(), LensError> {
     let db_file_name_for_cb = db_file_name.clone();
     let mut debouncer = new_debouncer(
         Duration::from_millis(250),
-        move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-            let Ok(events) = res else { return };
-            for event in events {
-                if event.kind != DebouncedEventKind::Any {
-                    continue;
-                }
-                if matches_db_path(&event.path, &db_file_name_for_cb) {
-                    let _ = tx.send(());
-                    break;
-                }
+        move |res: DebounceEventResult| {
+            let changed = match res {
+                Ok(DebouncedEventBatch::Rescan) => true,
+                Ok(DebouncedEventBatch::Events(events)) => events.iter().any(|event| {
+                    event.kind == DebouncedEventKind::Any
+                        && matches_db_path(&event.path, &db_file_name_for_cb)
+                }),
+                _ => false,
+            };
+            if changed {
+                let _ = tx.send(());
             }
         },
     )
