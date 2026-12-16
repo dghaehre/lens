@@ -384,7 +384,7 @@ impl AppState {
         let mut state = Self {
             history: None,
             history_dirty: true,
-            show_history: true,
+            show_history: false,
             file_diffs,
             sidebar_items,
             sidebar_visible,

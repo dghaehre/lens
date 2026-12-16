@@ -492,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_changes_keep_history_and_small_terminals_render_safely() {
+    fn history_starts_hidden_and_renders_safely_when_enabled() {
         use super::super::{render::render_empty_state, state::AppState};
         let mut state = AppState::new(vec![], None);
         state.history = Some(History {
@@ -508,9 +508,9 @@ mod tests {
             if width == 120 {
                 let buffer = terminal.backend().buffer();
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-                assert!(text.contains("History"));
+                assert!(!text.contains("History"));
                 assert!(text.contains("No changes detected"));
-                state.show_history = false;
+                state.show_history = true;
                 terminal
                     .draw(|frame| render_empty_state(frame, false, &state))
                     .unwrap();
@@ -521,8 +521,8 @@ mod tests {
                     .iter()
                     .map(|cell| cell.symbol())
                     .collect();
-                assert!(!text.contains("History"));
-                state.show_history = true;
+                assert!(text.contains("History"));
+                assert!(text.contains("No changes detected"));
             }
         }
         state.history = None;
