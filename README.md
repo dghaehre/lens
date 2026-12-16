@@ -49,7 +49,7 @@ cargo install lens
 # View uncommitted changes (worktree vs HEAD)
 lens
 
-# View worktree vs an earlier ref (commit, branch, tag, ...)
+# Git: compare the worktree with an earlier ref
 lens HEAD~3
 lens main
 
@@ -63,6 +63,11 @@ lens --no-watch
 # Stacked mode - walk commits in <ref>..HEAD one by one
 lens main --stacked
 
+# jj: review a change by revset, change ID, or bookmark
+lens @-
+lens 'latest(main..@)'
+lens main
+
 # jj: review the combined diff across a range
 lens 'main..@'
 lens --revset 'trunk()..@'
@@ -71,9 +76,11 @@ lens --revset 'trunk()..@'
 lens --focus src/main.rs
 ```
 
-lens always diffs the working tree against the supplied ref. To review a
-single historical commit, check it out (e.g. `git checkout <sha>`) and
-diff against its parent (`lens HEAD~1`).
+In Git, Lens compares the working tree with the supplied ref. In jj,
+`lens <revset>` works like `lens --revset <revset>`. Each selected change
+is shown against its own parents, oldest first. For example, `lens main`
+shows the change at the bookmark. Use `lens 'main..@'` to compare the
+working copy with that bookmark.
 
 In a jj repository, bounded ranges such as `main..@` and `trunk()..@` show
 one combined diff between the endpoint trees. They work as positional CLI
@@ -82,7 +89,6 @@ are snapshotted before loading, so `main..@` includes the working copy;
 a historical right endpoint uses that revision's contents. Edits reverted
 within the range disappear from the combined diff. Each endpoint must resolve
 to one revision. Use `lens main --stacked` for commit-by-commit review.
-Other `--revset` expressions continue to review selected commits individually.
 
 Lens loads effective revset aliases (including `trunk()`) using the installed
 `jj config list` at startup, then parses and evaluates revsets with `jj-lib`.

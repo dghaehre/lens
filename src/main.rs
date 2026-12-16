@@ -63,9 +63,13 @@ async fn run() -> Result<(), LensError> {
         Some(Command::Annotation(cmd)) => command::annotation::run(cmd, backend.as_ref()),
         Some(Command::Skill(_)) => unreachable!("handled above"),
         None => {
+            let (reference, revset) = cli
+                .diff
+                .review_target(backend.kind())
+                .map_err(|err| LensError::InvalidArguments(err.to_string()))?;
             let options = command::diff::DiffOptions {
-                reference: cli.diff.reference,
-                revset: cli.diff.revset,
+                reference,
+                revset,
                 file: cli.diff.file,
                 watch: !cli.diff.no_watch,
                 theme: cli.diff.theme.or(config.theme.clone()),

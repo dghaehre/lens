@@ -1,13 +1,14 @@
 use clap::{Args, Parser, Subcommand};
 
-use crate::commit_reference::CommitReference;
+use crate::commit_reference::{CommitReference, ReferenceParseError};
+use crate::vcs::VcsKind;
 
 /// Top-level CLI. With no subcommand, the existing diff TUI runs (preserving
 /// backward compatibility with `lens [reference]`). Subcommands provide the
 /// scripting surface for agents.
 #[derive(Parser)]
 #[command(name = "lens")]
-#[command(about = "Interactive side-by-side git diff viewer", long_about = None)]
+#[command(about = "Interactive side-by-side Git and Jujutsu diff viewer", long_about = None)]
 #[command(version)]
 pub struct Cli {
     /// Path to configuration file eg: ./path/to/lens.config.json
@@ -25,13 +26,11 @@ pub struct Cli {
 /// `lens main` still works without a subcommand.
 #[derive(Args, Debug, Clone)]
 pub struct DiffArgs {
-    /// Base of the diff. With no value, shows unstaged changes
-    /// (`git diff`). Use `--cached` for staged-only (`git diff --cached`).
-    /// Any other value (`main`, `HEAD`, `HEAD~3`, a SHA) is a ref to diff
-    /// the worktree against. In jj repositories, a bounded range (main..@)
-    /// compares the endpoint trees.
-    #[arg(value_parser = clap::value_parser!(CommitReference))]
-    pub reference: Option<CommitReference>,
+    /// Git base ref or jj revset. In jj, review each selected change
+    /// individually or use a bounded range (main..@) for a combined diff.
+    /// Omit to show working-copy changes.
+    #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub reference: Option<String>,
 
     /// Review a jj revset. Bounded ranges (main..@) show the combined
     /// endpoint diff; other revsets show selected commits individually.
@@ -58,6 +57,25 @@ pub struct DiffArgs {
     /// Initially focus on this file path
     #[arg(long)]
     pub focus: Option<String>,
+}
+
+impl DiffArgs {
+    pub fn review_target(
+        &self,
+        kind: VcsKind,
+    ) -> Result<(Option<CommitReference>, Option<String>), ReferenceParseError> {
+        match self.reference.as_deref() {
+            None => Ok((None, self.revset.clone())),
+            Some(raw)
+                if kind == VcsKind::Jj
+                    && !self.stacked
+                    && !matches!(raw, "--cached" | "--staged") =>
+            {
+                Ok((None, Some(raw.to_owned())))
+            }
+            Some(raw) => Ok((Some(raw.parse()?), None)),
+        }
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -215,6 +233,27 @@ mod tests {
         let cli = Cli::try_parse_from(["lens", "--revset", "main..@"]).unwrap();
         assert_eq!(cli.diff.revset.as_deref(), Some("main..@"));
         assert!(cli.diff.reference.is_none());
+    }
+
+    #[test]
+    fn positional_jj_revsets_match_explicit_review() {
+        for raw in ["@-", "sosk", "main", "latest(main..@)", "@- | @", "main..@"] {
+            let positional = Cli::try_parse_from(["lens", raw]).unwrap();
+            let explicit = Cli::try_parse_from(["lens", "--revset", raw]).unwrap();
+            assert_eq!(
+                positional.diff.review_target(VcsKind::Jj).unwrap(),
+                explicit.diff.review_target(VcsKind::Jj).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn git_and_stacked_reviews_keep_the_base_ref() {
+        let git = Cli::try_parse_from(["lens", "main"]).unwrap();
+        let stacked = Cli::try_parse_from(["lens", "main", "--stacked"]).unwrap();
+        let base = (Some(CommitReference("main".into())), None);
+        assert_eq!(git.diff.review_target(VcsKind::Git).unwrap(), base);
+        assert_eq!(stacked.diff.review_target(VcsKind::Jj).unwrap(), base);
     }
 
     #[test]
