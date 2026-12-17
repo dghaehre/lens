@@ -3581,6 +3581,10 @@ fn run_app_internal(
                                                 description: "Toggle sidebar",
                                             },
                                             KeyBind {
+                                                key: "p",
+                                                description: "Evolog: toggle step patch / full change",
+                                            },
+                                            KeyBind {
                                                 key: "h/l · g/gg",
                                                 description: "Evolog: older/newer · oldest/newest",
                                             },

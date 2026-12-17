@@ -121,12 +121,14 @@ To walk forward from the beginning, press `g` once and then use `l`.
 | `h` / `l` or `←` / `→` | Older / newer version |
 | `j` / `k` or `↓` / `↑` | Move down / up the timeline |
 | `g` / `gg` | Oldest / newest version |
-| `Tab` | Switch between step patch and full change |
+| `p` | Switch between step patch and full change |
+| `Tab` | Show or hide the file explorer |
 | `Enter` | Focus the selected patch |
 | `Esc` or `E` | Close Evolog and restore the original review |
 
 Once you press `Enter`, normal file and diff navigation applies. Use `h/l`
 to pan, `gg/G` to jump to the top or bottom, and `Tab` to toggle the sidebar.
+Press `p` to switch patch modes without leaving the diff.
 Press `E` or `Esc` to return to the timeline at the same version. You can
 also click a version or scroll over the timeline. Editing and annotations
 are available in the original review.

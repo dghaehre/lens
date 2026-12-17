@@ -571,7 +571,7 @@ impl VcsBackend for JjBackend {
         let version = read(&entry.commit_id)?;
         let mut files = Vec::new();
         let before = if full || entry.predecessors.is_empty() {
-            version.parent_tree(repo.as_ref()).block_on()
+            version.parent_tree(repo.index()).block_on()
         } else {
             let previous = entry
                 .predecessors
@@ -589,7 +589,7 @@ impl VcsBackend for JjBackend {
             }
             // Like jj evolog -p, move the previous patch onto this version's
             // parents so that a rebase does not include unrelated edits.
-            jj_lib::rewrite::rebase_to_dest_parent(repo.as_ref(), &previous, &version).block_on()
+            jj_lib::rewrite::rebase_to_dest_parent(repo.index(), &previous, &version).block_on()
         }
         .map_err(|e| VcsError::Other(e.to_string()))?;
         let after = version.tree();

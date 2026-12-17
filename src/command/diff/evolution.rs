@@ -92,6 +92,8 @@ impl Evolution {
             return Ok(());
         }
         let mut next = Self::review(state, &view.entries[index], full, backend)?;
+        next.focused_panel = state.focused_panel;
+        next.show_sidebar = state.show_sidebar;
         let mut view = state.evolution.take().unwrap();
         view.selected = index;
         view.full = full;
@@ -110,6 +112,10 @@ impl Evolution {
         let Some(view) = state.evolution.as_ref() else {
             return Ok(false);
         };
+        if key.code == KeyCode::Char('p') && key.modifiers.is_empty() {
+            Self::select(state, view.selected, !view.full, backend)?;
+            return Ok(true);
+        }
         if state.focused_panel != FocusedPanel::Evolog {
             if key.code == KeyCode::Char('E')
                 || (key.code == KeyCode::Esc
@@ -124,7 +130,6 @@ impl Evolution {
             return Ok(false);
         }
         let last = view.entries.len() - 1;
-        let mut full = view.full;
         let mut pending = PendingKey::None;
         let index = match key.code {
             KeyCode::Char('h' | 'j') | KeyCode::Left | KeyCode::Down => {
@@ -139,17 +144,13 @@ impl Evolution {
                 last
             }
             KeyCode::Char('G') => last,
-            KeyCode::Tab => {
-                full = !full;
-                view.selected
-            }
             KeyCode::Enter => {
                 state.focused_panel = FocusedPanel::DiffView;
                 return Ok(true);
             }
             _ => return Ok(false),
         };
-        Self::select(state, index, full, backend)?;
+        Self::select(state, index, view.full, backend)?;
         // Selecting a version creates a fresh review, so retain the first g afterwards.
         state.pending_key = pending;
         Ok(true)
@@ -165,7 +166,7 @@ impl Evolution {
         if self.full {
             "No file changes in this version."
         } else {
-            "No changes in this step. Use Tab in Evolog to see the full change."
+            "No changes in this step. Press p to see the full change."
         }
     }
 
@@ -187,9 +188,9 @@ impl Evolution {
             Span::styled(format!(" {mode} "), base.bold()),
             Span::styled(
                 if focus == FocusedPanel::Evolog {
-                    format!(" Enter diff  h/l  g oldest  gg newest  Tab {toggle}  Esc  ")
+                    format!(" Enter diff  h/l  g oldest  gg newest  p {toggle}  Esc  ")
                 } else {
-                    " E timeline  Tab sidebar  ".to_owned()
+                    format!(" E timeline  p {toggle}  Tab sidebar  ")
                 },
                 base.fg(t.text_secondary),
             ),
@@ -328,6 +329,13 @@ mod tests {
             Evolution::handle_key(state, KeyEvent::new(code, KeyModifiers::NONE), &backend).unwrap()
         };
         assert!(state.focused_panel == FocusedPanel::Evolog);
+        assert!(!press(&mut state, KeyCode::Tab));
+        assert!(!Evolution::handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &backend
+        )
+        .unwrap());
         assert!(press(&mut state, KeyCode::Enter));
         assert!(state.focused_panel == FocusedPanel::DiffView);
         for code in [
@@ -338,8 +346,13 @@ mod tests {
         ] {
             assert!(!press(&mut state, code));
         }
-        state.scroll = 4;
         state.show_sidebar = false;
+        assert!(press(&mut state, KeyCode::Char('p')));
+        assert_eq!(state.file_diffs[0].old_content, "fn base() {}\n");
+        assert!(!state.show_sidebar && state.focused_panel == FocusedPanel::DiffView);
+        assert!(press(&mut state, KeyCode::Char('p')));
+        assert_eq!(state.file_diffs[0].old_content, "fn first() {}\n");
+        state.scroll = 4;
         assert!(press(&mut state, KeyCode::Char('E')));
         assert!(state.show_sidebar && state.focused_panel == FocusedPanel::Evolog);
         assert_eq!(state.scroll, 4);
@@ -360,7 +373,7 @@ mod tests {
         assert_eq!(view.mouse_target(panel, click), None);
         navigate(&mut state, KeyCode::Char('h'));
         assert_eq!(state.file_diffs[0].filename, "JJ-COMMIT-DESCRIPTION");
-        navigate(&mut state, KeyCode::Tab);
+        navigate(&mut state, KeyCode::Char('p'));
         assert_eq!(state.file_diffs[0].old_content, "fn base() {}\n");
         assert_eq!(state.file_diffs[0].new_content, "fn first() {}\n");
         navigate(&mut state, KeyCode::Char('l'));
