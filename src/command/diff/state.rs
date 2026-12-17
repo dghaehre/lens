@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use crate::command::diff::annotation_store::{
-    AnnotationStore, GithubStore, InMemoryStore, NewAnnotation, NewReply, ReviewContext,
+    AnnotationStore, GithubStore, InMemoryStore, NewAnnotation, NewReply,
 };
 use crate::command::diff::context::{collect_context_nodes, ContextNode};
 use crate::command::diff::diff_algo::{
@@ -178,6 +178,13 @@ fn build_sidebar_visible_indices(
     visible
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationLocation {
+    InDiff,
+    Orphaned,
+    OutsideDiff,
+}
+
 pub struct AppState {
     pub is_jj: bool,
     pub evolution: Option<Box<super::evolution::Evolution>>,
@@ -253,9 +260,11 @@ pub struct AppState {
     stacked_viewed_files: HashMap<String, HashSet<String>>,
     /// The commit reference used to open the diff (e.g., "HEAD~2..HEAD", "main..feature")
     pub diff_reference: Option<String>,
-    /// Exact immutable parent/commit pair under review. `None` is the
-    /// established live working-copy view.
-    review_context: Option<ReviewContext>,
+    /// Local jj visibility is independent of the original diff's base and paths.
+    annotation_changes: Option<HashSet<String>>,
+    pub annotation_scope_error: Option<String>,
+    /// Origin for new local jj threads.
+    annotation_change_id: Option<String>,
     // Selection state
     /// Which panel has selection focus
     pub diff_panel_focus: DiffPanelFocus,
@@ -414,6 +423,8 @@ impl AppState {
             inactive_local_store: None,
             pr_info: None,
             jj_review: None,
+            annotation_changes: None,
+            annotation_scope_error: None,
             github_diff_matches: false,
             annotation_source_status: None,
             loading_message: None,
@@ -423,7 +434,7 @@ impl AppState {
             current_commit_index: 0,
             stacked_viewed_files: HashMap::new(),
             diff_reference: None,
-            review_context: None,
+            annotation_change_id: None,
             diff_panel_focus: DiffPanelFocus::default(),
             selection: Selection::default(),
             hunk_line_selection: None,
@@ -444,14 +455,14 @@ impl AppState {
             total_added,
             total_removed,
         };
-        state.load_annotations_for_current_files();
+        state.load_review_annotations();
         state
     }
 
     /// Refresh the annotation cache from the backing store (e.g., after
     /// an external CLI/agent write reported by the file watcher).
     pub fn reload_annotations(&mut self) {
-        self.load_annotations_for_current_files();
+        self.load_review_annotations();
         // The overlay attached to the current scroll line may have changed
         // size or disappeared; sub_scroll into a stale overlay would skip rows.
         self.sub_scroll = 0;
@@ -464,7 +475,7 @@ impl AppState {
         self.store.capabilities().read_only
     }
 
-    /// Update the GitHub target after loading or navigating the reviewed diff.
+    /// Update local annotation ancestry and the GitHub target for this review.
     /// Return whether an existing PR or GitHub store was invalidated.
     pub fn sync_jj_review(&mut self, backend: &dyn VcsBackend) -> bool {
         if backend.kind() != VcsKind::Jj {
@@ -493,6 +504,20 @@ impl AppState {
                 working_copy: selected.is_none() && range.is_none(),
             }
         });
+        // Trunk can advance without changing either endpoint of this review.
+        let scope = review
+            .as_ref()
+            .ok_or_else(|| "Could not resolve the jj review tip".to_string())
+            .and_then(|r| {
+                backend
+                    .annotation_change_ids(&r.head)
+                    .map_err(|e| format!("Could not load jj annotations: {e}"))
+            });
+        self.annotation_scope_error = scope.as_ref().err().cloned();
+        self.annotation_changes = Some(scope.unwrap_or_default());
+        self.annotation_change_id = review
+            .as_ref()
+            .and_then(|r| backend.get_change_id(&r.head).ok());
         if self.jj_review == review {
             return false;
         }
@@ -669,7 +694,7 @@ impl AppState {
                 let draft = NewAnnotation {
                     filename: ann.filename.clone(),
                     target: ann.target.clone(),
-                    review_context: ann.review_context.clone(),
+                    change_id: ann.change_id.clone(),
                     content: ann.root().content.clone(),
                     origin: "github".to_string(),
                     created_at: SystemTime::now(),
@@ -690,7 +715,7 @@ impl AppState {
                 let draft = NewAnnotation {
                     filename: ann.filename.clone(),
                     target: ann.target.clone(),
-                    review_context: self.review_context.clone(),
+                    change_id: self.annotation_change_id.clone(),
                     content: ann.root().content.clone(),
                     origin: "ui".to_string(),
                     created_at: SystemTime::now(),
@@ -706,18 +731,30 @@ impl AppState {
         }
     }
 
-    /// Repopulate `self.annotations` from the backing store, filtered to files
-    /// present in the current diff. Errors from the store are swallowed —
-    /// the cache simply stays empty if the store can't be read.
-    fn load_annotations_for_current_files(&mut self) {
-        let filenames: Vec<String> = self.file_diffs.iter().map(|f| f.filename.clone()).collect();
-        let result =
-            if self.annotation_source == AnnotationSource::Github && self.jj_review.is_some() {
-                self.store.list()
-            } else {
-                self.store
-                    .list_for_files_in_context(&filenames, self.review_context.as_ref())
-            };
+    pub fn can_annotate_review(&self) -> bool {
+        self.annotation_source == AnnotationSource::Github
+            || self.annotation_changes.as_ref().is_none_or(|ids| {
+                self.annotation_change_id
+                    .as_ref()
+                    .is_some_and(|id| ids.contains(id))
+            })
+    }
+
+    fn load_review_annotations(&mut self) {
+        let result = if self.annotation_source == AnnotationSource::Github
+            && self.jj_review.is_some()
+        {
+            self.store.list()
+        } else if let Some(ids) = &self.annotation_changes {
+            self.store.list().map(|mut threads| {
+                threads
+                    .retain(|thread| thread.change_id.as_ref().is_some_and(|id| ids.contains(id)));
+                threads
+            })
+        } else {
+            let filenames: Vec<_> = self.file_diffs.iter().map(|f| f.filename.clone()).collect();
+            self.store.list_for_files(&filenames)
+        };
         match result {
             Ok(list) => self.annotations = list,
             Err(_) => self.annotations.clear(),
@@ -1258,13 +1295,6 @@ impl AppState {
         self.diff_reference = reference;
     }
 
-    /// Set the immutable parent/commit pair for annotation lookup. The caller
-    /// reloads immediately after changing it, which rebuilds the cache under
-    /// the new context.
-    pub fn set_review_context(&mut self, review_context: Option<ReviewContext>) {
-        self.review_context = review_context;
-    }
-
     /// Initialize stacked mode with commits
     pub fn init_stacked_mode(&mut self, commits: Vec<StackedCommitInfo>) {
         self.stacked_mode = true;
@@ -1278,7 +1308,7 @@ impl AppState {
         self.stacked_commits.clear();
         self.current_commit_index = 0;
         self.stacked_viewed_files.clear();
-        self.set_review_context(None);
+        self.annotation_change_id = None;
     }
 
     /// Get the current commit info if in stacked mode
@@ -1358,10 +1388,7 @@ impl AppState {
         self.total_removed = total_removed;
         self.sidebar_items = build_file_tree(&self.file_diffs);
 
-        // Repopulate annotations from the store for the new file set.
-        // Annotations for files no longer in the diff remain in persistent
-        // storage but are dropped from the cache.
-        self.load_annotations_for_current_files();
+        self.load_review_annotations();
         let filenames: HashSet<&str> = self
             .file_diffs
             .iter()
@@ -1473,10 +1500,13 @@ impl AppState {
         content: String,
         created_at: SystemTime,
     ) -> Option<AnnotationId> {
+        if !self.can_annotate_review() {
+            return None;
+        }
         let draft = NewAnnotation {
             filename,
             target,
-            review_context: self.review_context.clone(),
+            change_id: self.annotation_change_id.clone(),
             content,
             origin: "ui".to_string(),
             created_at,
@@ -1784,7 +1814,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_review_annotations_are_isolated_from_live_annotations() {
+    fn jj_reviews_ignore_unscoped_annotations_even_on_matching_files() {
         let mut state = AppState::with_store(
             vec![make_file_diff("src/lib.rs")],
             None,
@@ -1798,10 +1828,8 @@ mod tests {
         );
         assert_eq!(state.annotations.len(), 1);
 
-        state.set_review_context(Some(ReviewContext {
-            old_change_id: "parent-change".to_string(),
-            new_change_id: "change".to_string(),
-        }));
+        state.annotation_changes = Some(HashSet::from(["change".to_string()]));
+        state.annotation_change_id = Some("change".to_string());
         state.reload_annotations();
         assert!(state.annotations.is_empty());
 
@@ -1814,9 +1842,8 @@ mod tests {
         assert_eq!(state.annotations.len(), 1);
         assert_eq!(state.annotations[0].root().content, "historical note");
 
-        state.set_review_context(None);
         state.reload_annotations();
         assert_eq!(state.annotations.len(), 1);
-        assert_eq!(state.annotations[0].root().content, "live note");
+        assert_eq!(state.annotations[0].root().content, "historical note");
     }
 }

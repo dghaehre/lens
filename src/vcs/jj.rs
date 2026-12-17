@@ -230,6 +230,13 @@ impl JjBackend {
         Ok(text)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_trunk(&mut self, revset: &str) {
+        self.aliases
+            .insert("trunk()", revset.to_string(), None)
+            .unwrap();
+    }
+
     fn parse_revset_aliases(text: &str) -> Result<RevsetAliasesMap, VcsError> {
         let layer = ConfigLayer::parse(ConfigSource::User, text)
             .map_err(|e| VcsError::Other(format!("jj alias configuration: {e}")))?;
@@ -608,6 +615,76 @@ impl VcsBackend for JjBackend {
         VcsKind::Jj
     }
 
+    fn working_root(&self) -> &Path {
+        self.workspace.workspace_root()
+    }
+
+    fn change_editor(
+        &self,
+        commit: &str,
+        filename: &str,
+        editor: &[String],
+    ) -> Result<Command, VcsError> {
+        let target = self.resolve_single_commit(commit)?;
+        let id = target.id().hex();
+        if !self
+            .resolve_revset(&format!("immutable() & {id}"))?
+            .is_empty()
+        {
+            return Err(VcsError::Other(
+                "This change is immutable. Use e to edit the working copy.".into(),
+            ));
+        }
+        let path = RepoPath::from_internal_string(filename)
+            .map_err(|e| VcsError::InvalidRef(e.to_string()))?;
+        let value = target
+            .tree()
+            .path_value(path)
+            .block_on()
+            .map_err(|e| VcsError::Other(e.to_string()))?;
+        if !matches!(
+            value.as_resolved(),
+            Some(Some(jj_lib::backend::TreeValue::File { .. }))
+        ) {
+            return Err(VcsError::Other(
+                "The selected change must contain a regular, conflict-free file.".into(),
+            ));
+        }
+
+        // jj checks out only the requested file. It substitutes $right in
+        // the argument vector and imports edits only on successful exit.
+        let (program, args) = editor
+            .split_first()
+            .ok_or_else(|| VcsError::Other("Empty editor command".into()))?;
+        let mut args = args.to_vec();
+        args.push(format!("$right/{filename}"));
+        let mut command = Command::new("jj");
+        command
+            .current_dir(self.working_root())
+            .args([
+                "--quiet",
+                "--no-pager",
+                "--config",
+                "ui.diff-instructions=false",
+            ])
+            .arg("--config")
+            .arg(format!(
+                "merge-tools.lens-edit.program={}",
+                serde_json::json!(program)
+            ))
+            .arg("--config")
+            .arg(format!(
+                "merge-tools.lens-edit.edit-args={}",
+                serde_json::json!(args)
+            ))
+            .args(["diffedit", "--tool", "lens-edit", "-r"])
+            // A concurrent rewrite must not turn this into an edit of a hidden version.
+            .arg(format!("{id} & ::visible_heads()"))
+            .arg("--")
+            .arg(format!("root-file:{}", serde_json::json!(filename)));
+        Ok(command)
+    }
+
     fn state_dir(&self) -> &Path {
         &self.state_dir
     }
@@ -714,6 +791,18 @@ impl VcsBackend for JjBackend {
         Ok(commit.id().hex())
     }
 
+    /// Logical change IDs reachable from the review tip but absent from trunk.
+    fn annotation_change_ids(
+        &self,
+        head: &str,
+    ) -> Result<std::collections::HashSet<String>, VcsError> {
+        Ok(self
+            .resolve_revset(&format!("trunk()..({head})"))?
+            .into_iter()
+            .map(|commit| commit.change_id().reverse_hex())
+            .collect())
+    }
+
     fn get_change_id(&self, reference: &str) -> Result<String, VcsError> {
         let commit = self.resolve_single_commit(reference)?;
         // `reverse_hex()` is jj's display/revset alphabet. Store the full
@@ -752,20 +841,6 @@ impl VcsBackend for JjBackend {
             .block_on()
             .map_err(|e| VcsError::Other(format!("merge parent trees: {e}")))?;
         self.read_file_from_tree(&tree, path)
-    }
-
-    fn get_parent_change_identity(&self, reference: &str) -> Result<String, VcsError> {
-        let commit = self.resolve_single_commit(reference)?;
-        let parents = commit
-            .parents()
-            .block_on()
-            .map_err(|e| VcsError::Other(e.to_string()))?;
-        let mut ids: Vec<_> = parents
-            .iter()
-            .map(|c| c.change_id().reverse_hex())
-            .collect();
-        ids.sort();
-        Ok(ids.join("+"))
     }
 
     fn get_range_changed_files(&self, from: &str, to: &str) -> Result<Vec<String>, VcsError> {
@@ -920,6 +995,84 @@ mod tests {
         // After commit, @ is a new empty change. Add an unstaged edit:
         std::fs::write(path.join("a.txt"), "hello\nworld\n").unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn change_editor_updates_only_the_selected_version_and_path() {
+        if !jj_available() {
+            return;
+        }
+        let dir = setup_pure_jj_repo();
+        let root = dir.path();
+        let filename = "src/file [1].rs";
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join(filename), "first\nsecond\n").unwrap();
+        run_jj(root, &["commit", "-m", "to edit"]);
+        std::fs::write(root.join("b.txt"), "unrelated\n").unwrap();
+        let backend = JjBackend::new(root).unwrap();
+        let working = backend.get_change_id("@").unwrap();
+        let target = backend.resolve_ref("@-").unwrap();
+        let change = backend.get_change_id("@-").unwrap();
+        let editor = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"
+            test "$1" = +2 && test "$(sed -n '2p' "$2")" = second || exit 1
+            printf 'first\nupdated\n' > "$2"
+            echo backup > "$2~"
+        "#
+            .into(),
+            "editor".into(),
+            "+2".into(),
+        ];
+        let mut edit = backend.change_editor(&target, filename, &editor).unwrap();
+        let output = edit.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        backend.refresh().unwrap();
+        assert_eq!(backend.get_change_id("@").unwrap(), working);
+        assert_eq!(backend.get_change_id("@-").unwrap(), change);
+        assert_ne!(backend.resolve_ref("@-").unwrap(), target);
+        assert_eq!(
+            backend
+                .get_file_content_at_ref("@-", Path::new(filename))
+                .unwrap(),
+            "first\nupdated\n"
+        );
+        assert_eq!(
+            backend.get_changed_files("@-").unwrap(),
+            ["a.txt", filename]
+        );
+        assert_eq!(backend.get_changed_files("@").unwrap(), ["b.txt"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "unrelated\n"
+        );
+        assert!(
+            !edit.output().unwrap().status.success(),
+            "stale target must fail"
+        );
+        assert!(backend.change_editor("@-", "missing", &editor).is_err());
+        assert!(backend.change_editor("root()", filename, &editor).is_err());
+        let failing = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"echo discarded > "$1"; exit 1"#.into(),
+            "editor".into(),
+        ];
+        let before = backend.resolve_ref("@-").unwrap();
+        let result = backend
+            .change_editor("@-", filename, &failing)
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        backend.refresh().unwrap();
+        assert_eq!(backend.resolve_ref("@-").unwrap(), before);
     }
 
     #[test]
@@ -1097,7 +1250,7 @@ mod tests {
             .create(NewAnnotation {
                 filename: "a.txt".to_string(),
                 target: AnnotationTarget::File,
-                review_context: None,
+                change_id: None,
                 content: "needs a look".to_string(),
                 origin: "agent".to_string(),
                 created_at: std::time::SystemTime::UNIX_EPOCH,

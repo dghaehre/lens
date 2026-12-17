@@ -19,6 +19,7 @@ indoc = "2.0.9"
 dirs = "7.0.0"
 ratatui = "0.30.2"
 crossterm = "0.29.0"
+shlex = "2.0.1"
 similar = { version = "3.3.0", features = ["inline", "unicode"] }
 notify = "9.0.0"
 notify-debouncer-mini = "0.8.0"

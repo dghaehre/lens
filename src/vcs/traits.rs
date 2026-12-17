@@ -40,6 +40,18 @@ pub trait VcsBackend {
     /// worktrees/workspaces of one repo get independent state.
     fn state_dir(&self) -> &Path;
 
+    fn working_root(&self) -> &Path;
+
+    /// Build an interactive command for a single file of a reviewed change.
+    fn change_editor(
+        &self,
+        _commit: &str,
+        _filename: &str,
+        _editor: &[String],
+    ) -> Result<std::process::Command, VcsError> {
+        Err(VcsError::Unsupported("Editing a change requires jj".into()))
+    }
+
     /// Currently checked-out branch name (git) or bookmark(s) at `@` (jj).
     /// Returns `Ok(None)` in detached-HEAD or no-bookmark cases.
     fn get_current_branch(&self) -> Result<Option<String>, VcsError>;
@@ -77,6 +89,16 @@ pub trait VcsBackend {
     /// for jj.
     fn resolve_ref(&self, reference: &str) -> Result<String, VcsError>;
 
+    /// Logical change IDs reachable from the review tip but absent from trunk.
+    fn annotation_change_ids(
+        &self,
+        _head: &str,
+    ) -> Result<std::collections::HashSet<String>, VcsError> {
+        Err(VcsError::Unsupported(
+            "annotation ancestry is jj-only".into(),
+        ))
+    }
+
     /// Stable logical identity for a jj change. A change ID survives normal
     /// jj rewrites, unlike the commit ID that names one particular version of
     /// the change. Git has no equivalent and keeps the default unsupported.
@@ -94,11 +116,6 @@ pub trait VcsBackend {
     fn get_parent_file_content(&self, reference: &str, path: &Path) -> Result<String, VcsError> {
         let parent = self.get_parent_ref_or_empty(reference)?;
         self.get_file_content_at_ref(&parent, path)
-    }
-
-    /// Logical identity of the comparison base for review annotations.
-    fn get_parent_change_identity(&self, reference: &str) -> Result<String, VcsError> {
-        self.get_change_id(&self.get_parent_ref_or_empty(reference)?)
     }
 
     /// Files changed by a single commit (vs its parent), or by a `from..to`

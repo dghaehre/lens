@@ -110,6 +110,24 @@ or use `--no-watch` to disable automatic refresh. The selected change stays sele
 the picker also reflects the refreshed history. Historical review still reads
 commit contents, so unrelated working-copy edits are not included.
 
+#### Edit a file during review
+
+Press `e` to open the working-copy file in `$EDITOR`. In a jj review, press
+`Ctrl+e` to edit the file **in the selected change**. For example, open
+`lens @-`, press `v` and use `j/k` to select a line, then press `Ctrl+e`.
+Lens passes the selected line, current search match, or focused hunk to
+the editor as `+LINE`. Set `EDITOR` to a command that waits until you close
+the file, such as `nvim` or `vim`.
+
+`Ctrl+e` uses `jj diffedit` on a temporary copy of that one file. Save and
+exit to rewrite the change. jj rebases descendants as usual, which can
+produce conflicts. Your working copy stays on its own change. Lens refreshes
+the review even with `--no-watch`.
+
+Choose a single mutable change or a commit in a stack. Combined ranges,
+Evolog versions, deleted files, symlinks and unresolved conflicts are
+unavailable for direct change editing.
+
 #### How a jj change evolved
 
 Open a change with `lens @-` or `lens <change-id>` and press `E` to focus
@@ -202,6 +220,27 @@ Priority: CLI flag > config file > `LENS_THEME` env var > OS auto-detect.
 
 Annotated lines display a `▍` gutter indicator. Use `I` to view, edit, delete, copy, or export all annotations.
 
+In jj, local annotations follow their change ID through rewrites and rebases.
+The review includes notes from `trunk()..TIP`, where `TIP` is the selected
+change, the right endpoint of a range, or `@` for a working-copy review.
+When the origin reaches trunk, Lens hides its notes without deleting them.
+A rebase onto trunk keeps notes on changes that are still ahead of trunk.
+
+Press `I` to see inherited notes even when the diff is empty. Rows marked
+**Outside diff** open the thread preview with Enter. Inline navigation skips
+those files. Line numbers refer to the original annotation and do not track
+edits.
+
+`lens annotation new` defaults to `@` in jj. To annotate another change,
+use `lens annotation new --change-id <id> --file <path> "Review note"`.
+A unique prefix works. The JSON field `change_id` contains the full ID.
+Git annotations use `null` and are matched by file.
+
+Opening an older database upgrades it automatically. Lens keeps the reviewed
+change ID from each stored pair. Notes without an ID stay in SQLite and are
+hidden in jj reviews. The scripting commands `lens annotation list` and
+`lens annotation watch` remain repository-wide.
+
 #### GitHub Pull Requests
 
 With an authenticated `gh` CLI, press `P` for PR details, checks, and conversation.
@@ -223,7 +262,8 @@ in the annotation list.
 - `v`: Select a line inside the focused hunk
 - `tab`: Toggle sidebar
 - `space`: Mark file as viewed
-- `e`: Open file in editor
+- `e`: Edit the working-copy file
+- `Ctrl+e`: Edit the file in the selected jj change
 - `E`: Browse versions of the selected jj change
 - `y`: Copy selection, or the focused hunk with `filename:line` and three lines of diff context (filename only when there is no text hunk)
 - `i`: Annotate selection / hunk / file

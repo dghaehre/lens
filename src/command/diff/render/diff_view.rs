@@ -2892,7 +2892,7 @@ mod tests {
             },
             filename: "src/main.rs".to_string(),
             target: AnnotationTarget::File,
-            review_context: None,
+            change_id: None,
             comments,
             resolved: false,
         }

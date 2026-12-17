@@ -715,10 +715,6 @@ mod tests {
         assert_eq!(diffs[0].old_content, "right parent\n");
         assert_eq!(diffs[0].new_content, "merge edit\n");
         assert_eq!(diffs[0].status, FileStatus::Modified);
-        assert!(backend
-            .get_parent_change_identity("@")
-            .unwrap()
-            .contains('+'));
     }
 
     #[test]

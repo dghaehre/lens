@@ -9,7 +9,7 @@ use ratatui::{
 
 use crate::command::diff::annotation::{AnnotationEditor, AnnotationEditorResult};
 use crate::command::diff::highlight::highlight_line_spans;
-use crate::command::diff::state::{Annotation, AnnotationId};
+use crate::command::diff::state::{Annotation, AnnotationId, AnnotationLocation};
 use crate::command::diff::theme;
 
 /// Upper bound on the wrap column for the PR description body. We never
@@ -105,7 +105,7 @@ pub enum ModalContent {
     },
     Annotations {
         title: String,
-        items: Vec<String>,
+        items: Vec<AnnotationLocation>,
         annotations: Vec<Annotation>,
         /// Diff snippets parallel to `annotations`: each entry is a list of
         /// `(line_number, content)` pairs around the annotation's anchor,
@@ -396,7 +396,7 @@ impl Modal {
 
     pub fn annotations(
         title: impl Into<String>,
-        items: Vec<String>,
+        items: Vec<AnnotationLocation>,
         annotations: Vec<Annotation>,
         snippets: Vec<Vec<(usize, String)>>,
         source_label: impl Into<String>,
@@ -1159,7 +1159,7 @@ impl Modal {
         frame: &mut Frame,
         area: Rect,
         title: &str,
-        items: &[String],
+        items: &[AnnotationLocation],
         annotations: &[Annotation],
         snippets: &[Vec<(usize, String)>],
         selected: usize,
@@ -1382,7 +1382,14 @@ impl Modal {
             } else {
                 "copy to github"
             };
-            push_pair(&mut spans, "↵", "jump", false);
+            let enter_action = if source_focused {
+                "switch"
+            } else if items.get(selected) == Some(&AnnotationLocation::OutsideDiff) {
+                "preview"
+            } else {
+                "jump"
+            };
+            push_pair(&mut spans, "↵", enter_action, false);
             push_pair(&mut spans, "e", "edit", false);
             push_pair(&mut spans, "r", "reply", false);
             push_pair(&mut spans, "x", "resolve", false);
@@ -1783,6 +1790,13 @@ impl Modal {
                         }),
                         // Jump to the annotation in the diff — same primary
                         // action as `enter` in the list view.
+                        KeyCode::Enter
+                            if items.get(*selected) == Some(&AnnotationLocation::OutsideDiff) =>
+                        {
+                            *focused_preview = true;
+                            *preview_scroll = 0;
+                            None
+                        }
                         KeyCode::Enter => {
                             annotations
                                 .get(*selected)
@@ -1901,6 +1915,13 @@ impl Modal {
                         }
                         KeyCode::Enter if *source_focused => {
                             Some(ModalResult::AnnotationSourceSwitch)
+                        }
+                        KeyCode::Enter
+                            if items.get(*selected) == Some(&AnnotationLocation::OutsideDiff) =>
+                        {
+                            *focused_preview = true;
+                            *preview_scroll = 0;
+                            None
                         }
                         KeyCode::Enter => {
                             annotations
@@ -2133,7 +2154,7 @@ fn render_source_picker_row(
 fn render_annotation_list(
     frame: &mut Frame,
     area: Rect,
-    items: &[String],
+    items: &[AnnotationLocation],
     annotations: &[Annotation],
     selected: usize,
     source_focused: bool,
@@ -2158,13 +2179,8 @@ fn render_annotation_list(
             // so it's obvious which row `enter` acts on.
             let is_selected = i == selected && !source_focused;
 
-            // Orphaned status isn't carried on Annotation itself — it's
-            // derived in `build_annotation_list` and surfaced in the items
-            // string via "(orphaned)". Parse it back out here.
-            let orphaned = items
-                .get(i)
-                .map(|s| s.contains("(orphaned)"))
-                .unwrap_or(false);
+            let location = items[i];
+            let orphaned = location != AnnotationLocation::InDiff;
             let resolved = ann.resolved;
             let comment_count = ann.comments.len();
 
@@ -2198,11 +2214,18 @@ fn render_annotation_list(
             // annotations skip the line range so the subtitle stays clean.
             let line_range = ann.line_range_display();
             let label = ann.target_label();
-            let subtitle = if line_range.is_empty() {
+            let mut subtitle = if line_range.is_empty() {
                 format!("{} · {}", ann.filename, label)
             } else {
                 format!("{} · {} · {}", ann.filename, line_range, label)
             };
+
+            if location == AnnotationLocation::OutsideDiff {
+                subtitle.insert_str(0, "Outside diff · ");
+            }
+            if let Some(change_id) = &ann.change_id {
+                subtitle.push_str(&format!(" · {:.8}", change_id));
+            }
 
             // Right-hand badges on line 1: comment count + time. Pluralise
             // "comment(s)" so a single-comment thread doesn't read awkwardly.
@@ -2483,6 +2506,12 @@ fn build_annotation_preview_lines(
         Span::styled("▎ ", Style::default().fg(t.ui.border_focused).bold()),
         Span::styled(location, Style::default().fg(t.ui.text_primary).bold()),
     ];
+    if let Some(change_id) = &ann.change_id {
+        header_spans.push(Span::styled(
+            format!(" · {:.12}", change_id),
+            Style::default().fg(t.ui.text_muted),
+        ));
+    }
     if ann.resolved {
         header_spans.push(Span::styled("  ", Style::default()));
         header_spans.push(Span::styled(

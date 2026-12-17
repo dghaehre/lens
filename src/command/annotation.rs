@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::command::diff::annotation_store::{
     Annotation, AnnotationError, AnnotationId, AnnotationStore, AnnotationTarget, Comment,
-    NewAnnotation, NewReply, ReviewContext, SqliteStore,
+    NewAnnotation, NewReply, SqliteStore,
 };
 use crate::command::diff::types::DiffPanelFocus;
 use crate::config::cli::{
@@ -23,14 +23,14 @@ use crate::config::cli::{
     AnnotationReplyArgs, AnnotationResolveArgs, AnnotationWatchArgs, PanelArg,
 };
 use crate::error::LensError;
-use crate::vcs::VcsBackend;
+use crate::vcs::{VcsBackend, VcsKind};
 
 pub fn run(command: AnnotationCommand, backend: &dyn VcsBackend) -> Result<(), LensError> {
     let db_path = backend.state_dir().join("lens.db");
     let mut store = open_store(&db_path)?;
     match command {
         AnnotationCommand::List(args) => list(&store, args),
-        AnnotationCommand::New(args) => new(&mut store, args),
+        AnnotationCommand::New(args) => new(&mut store, args, backend),
         AnnotationCommand::Reply(args) => reply(&mut store, args),
         AnnotationCommand::Resolve(args) => resolve(&mut store, args),
         AnnotationCommand::Delete(args) => delete(&mut store, args),
@@ -59,24 +59,25 @@ fn list(store: &SqliteStore, args: AnnotationListArgs) -> Result<(), LensError> 
     Ok(())
 }
 
-fn new(store: &mut SqliteStore, args: AnnotationNewArgs) -> Result<(), LensError> {
+fn new(
+    store: &mut SqliteStore,
+    args: AnnotationNewArgs,
+    backend: &dyn VcsBackend,
+) -> Result<(), LensError> {
     let target = build_target(args.line, args.line_end, args.panel)?;
-    let review_context = match (args.old_change_id, args.new_change_id) {
-        (Some(old_change_id), Some(new_change_id)) => Some(ReviewContext {
-            old_change_id,
-            new_change_id,
-        }),
-        (None, None) => None,
-        _ => {
+    let change_id = match backend.kind() {
+        VcsKind::Jj => Some(backend.get_change_id(args.change_id.as_deref().unwrap_or("@"))?),
+        VcsKind::Git if args.change_id.is_some() => {
             return Err(LensError::InvalidArguments(
-                "--old-change-id and --new-change-id must be supplied together".to_string(),
+                "--change-id requires a jj repository".into(),
             ));
         }
+        VcsKind::Git => None,
     };
     let draft = NewAnnotation {
         filename: args.file,
         target,
-        review_context,
+        change_id,
         content: args.content,
         origin: args.source,
         created_at: SystemTime::now(),
@@ -178,10 +179,7 @@ fn annotation_to_json(annotation: &Annotation) -> Value {
         "origin": annotation.id.origin,
         "filename": annotation.filename,
         "target": target_to_json(&annotation.target),
-        "review_context": annotation.review_context.as_ref().map(|context| json!({
-            "old_change_id": context.old_change_id,
-            "new_change_id": context.new_change_id,
-        })),
+        "change_id": annotation.change_id,
         "resolved": annotation.resolved,
         "created_at": secs_since_epoch(annotation.created_at()),
         "comments": annotation.comments.iter().map(comment_to_json).collect::<Vec<_>>(),
@@ -382,10 +380,18 @@ mod tests {
             },
             filename: "x.rs".to_string(),
             target: AnnotationTarget::File,
-            review_context: None,
+            change_id: None,
             comments,
             resolved,
         }
+    }
+
+    #[test]
+    fn json_reports_the_single_origin_change_id() {
+        let mut thread = ann("1", false, vec![comment("ui")]);
+        assert!(annotation_to_json(&thread)["change_id"].is_null());
+        thread.change_id = Some("origin".into());
+        assert_eq!(annotation_to_json(&thread)["change_id"], "origin");
     }
 
     fn actionable(all: Vec<Annotation>, agent: &str) -> Vec<String> {

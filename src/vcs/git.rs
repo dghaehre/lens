@@ -871,6 +871,10 @@ impl super::VcsBackend for GitBackend {
         super::VcsKind::Git
     }
 
+    fn working_root(&self) -> &Path {
+        self.repo.workdir().unwrap_or_else(|| self.git_dir())
+    }
+
     fn state_dir(&self) -> &Path {
         self.git_dir()
     }

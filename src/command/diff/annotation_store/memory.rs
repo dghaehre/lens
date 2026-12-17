@@ -66,7 +66,7 @@ impl AnnotationStore for InMemoryStore {
             id,
             filename: draft.filename,
             target: draft.target,
-            review_context: draft.review_context,
+            change_id: draft.change_id,
             comments: vec![root],
             resolved: false,
         };

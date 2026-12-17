@@ -5,6 +5,7 @@ mod clipboard;
 mod context;
 mod coordinates;
 mod diff_algo;
+mod editor;
 mod evolution;
 pub mod highlight;
 mod history;

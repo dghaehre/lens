@@ -16,7 +16,7 @@ use crossterm::{
 use ratatui::prelude::*;
 
 use super::annotation::{AnnotationEditor, AnnotationEditorResult};
-use super::annotation_store::{AnnotationStore, InMemoryStore, ReviewContext, SqliteStore};
+use super::annotation_store::{AnnotationStore, InMemoryStore, SqliteStore};
 use super::coordinates::{extract_selected_text, PanelLayout};
 use super::evolution::Evolution;
 use super::highlight;
@@ -24,12 +24,12 @@ use super::history::revision_graph_row;
 use super::loader::{get_current_branch, load_file_diffs, load_single_commit_diffs};
 use super::pr_comment_editor::{PrCommentEditor, PrCommentEditorResult, PrCommentIntent};
 use super::render::{
-    render_diff, render_empty_state, truncate_path, FilePickerItem, KeyBind, KeyBindSection, Modal,
-    ModalContent, ModalFileStatus, ModalResult, RevsetPickerItem,
+    render_diff, render_empty_state, FilePickerItem, KeyBind, KeyBindSection, Modal, ModalContent,
+    ModalFileStatus, ModalResult, RevsetPickerItem,
 };
 use super::state::{
-    adjust_scroll_for_hunk, adjust_scroll_to_line, AnnotationSource, AppState, PendingGhAction,
-    PendingKey,
+    adjust_scroll_for_hunk, adjust_scroll_to_line, AnnotationLocation, AnnotationSource, AppState,
+    PendingGhAction, PendingKey,
 };
 use super::theme;
 use super::types::{
@@ -69,8 +69,7 @@ fn refresh_review(state: &mut AppState, backend: &dyn VcsBackend) -> Result<(), 
             .collect::<Result<Vec<_>, String>>()?;
         state.save_stacked_viewed_files();
         state.stacked_commits = commits;
-        if let Some(commit) = state.current_commit() {
-            state.set_review_context(review_context_for_commit(&commit.commit_id, backend));
+        if state.current_commit().is_some() {
             state.load_stacked_viewed_files();
         }
     }
@@ -96,7 +95,6 @@ fn navigate_stacked_commit(
         .get(new_index)
         .map(|commit| commit.commit_id.clone())
     {
-        state.set_review_context(review_context_for_commit(&commit_id, backend));
         let file_diffs = load_single_commit_diffs(&commit_id, &options.file, backend);
         state.sync_jj_review(backend);
         state.reload(file_diffs, None);
@@ -105,33 +103,6 @@ fn navigate_stacked_commit(
     } else {
         false
     }
-}
-
-/// Annotation identity for one immutable jj diff. Full change IDs, rather
-/// than commit IDs or the user-entered revset, let annotations follow normal
-/// jj rewrites while remaining unambiguous.
-fn review_context_for_commit(commit_id: &str, backend: &dyn VcsBackend) -> Option<ReviewContext> {
-    if backend.kind() != VcsKind::Jj {
-        return None;
-    }
-    let old_change_id = backend.get_parent_change_identity(commit_id).ok()?;
-    let new_change_id = backend.get_change_id(commit_id).ok()?;
-    Some(ReviewContext {
-        old_change_id,
-        new_change_id,
-    })
-}
-
-fn review_context_for_range(
-    options: &DiffOptions,
-    backend: &dyn VcsBackend,
-) -> Option<ReviewContext> {
-    let raw = options.reference.as_ref()?.as_str();
-    let (from, to) = crate::commit_reference::split_endpoint_range(raw)?;
-    Some(ReviewContext {
-        old_change_id: backend.get_change_id(from).ok()?,
-        new_change_id: backend.get_change_id(to).ok()?,
-    })
 }
 
 /// Adjust sidebar scroll to ensure the selected item is visible.
@@ -289,43 +260,6 @@ fn alternate_diff_panel(panel: DiffPanelFocus) -> DiffPanelFocus {
     match panel {
         DiffPanelFocus::Old => DiffPanelFocus::New,
         DiffPanelFocus::New | DiffPanelFocus::None => DiffPanelFocus::Old,
-    }
-}
-
-/// Format an annotation for display in the annotations list.
-fn format_annotation_preview(annotation: &super::state::Annotation, orphaned: bool) -> String {
-    let preview = annotation.root().content.lines().next().unwrap_or("");
-    let preview = if preview.len() > 40 {
-        format!("{}...", &preview[..40])
-    } else {
-        preview.to_string()
-    };
-    let truncated_filename = truncate_path(&annotation.filename, 30);
-    let line_display = annotation.line_range_display();
-    let label = annotation.target_label();
-    let orphan_tag = if orphaned { " (orphaned)" } else { "" };
-    let resolved_tag = if annotation.resolved { "✓ " } else { "" };
-    if line_display.is_empty() {
-        format!(
-            "{}{} [{}]{} | {} | {}",
-            resolved_tag,
-            truncated_filename,
-            label,
-            orphan_tag,
-            preview,
-            annotation.format_time()
-        )
-    } else {
-        format!(
-            "{}{}:{} [{}]{} | {} | {}",
-            resolved_tag,
-            truncated_filename,
-            line_display,
-            label,
-            orphan_tag,
-            preview,
-            annotation.format_time()
-        )
     }
 }
 
@@ -769,7 +703,7 @@ fn build_pr_body_markdown(pr: &crate::vcs::github::PrInfo) -> String {
 fn build_annotation_list(
     state: &AppState,
 ) -> (
-    Vec<String>,
+    Vec<AnnotationLocation>,
     Vec<super::state::Annotation>,
     Vec<Vec<(usize, String)>>,
 ) {
@@ -811,11 +745,14 @@ fn build_annotation_list(
             .then_with(|| anchor_line(a).cmp(&anchor_line(b)))
     });
 
-    let mut items: Vec<String> = active
-        .iter()
-        .map(|a| format_annotation_preview(a, false))
-        .collect();
-    items.extend(orphaned.iter().map(|a| format_annotation_preview(a, true)));
+    let mut items = vec![AnnotationLocation::InDiff; active.len()];
+    items.extend(orphaned.iter().map(|a| {
+        if state.file_diffs.iter().any(|f| f.filename == a.filename) {
+            AnnotationLocation::Orphaned
+        } else {
+            AnnotationLocation::OutsideDiff
+        }
+    }));
     let mut annotations: Vec<super::state::Annotation> = active.into_iter().cloned().collect();
     annotations.extend(orphaned.into_iter().cloned());
 
@@ -846,23 +783,26 @@ fn build_annotation_list(
 /// have shifted out from under an open modal — external DB writes, source
 /// switches, reply/edit/resolve actions.
 fn rebuild_annotations_modal(state: &AppState, current: Option<&Modal>) -> Modal {
-    let (prev_selected, prev_source_focused, prev_focused_preview, prev_preview_scroll) =
+    let (prev_selected, prev_id, prev_source_focused, prev_focused_preview, prev_preview_scroll) =
         match current.map(|m| &m.content) {
             Some(ModalContent::Annotations {
                 selected,
+                annotations,
                 source_focused,
                 focused_preview,
                 preview_scroll,
                 ..
             }) => (
                 *selected,
+                annotations.get(*selected).map(|a| &a.id),
                 *source_focused,
                 *focused_preview,
                 *preview_scroll,
             ),
-            _ => (0, false, false, 0),
+            _ => (0, None, false, false, 0),
         };
     let (items, annotations, snippets) = build_annotation_list(state);
+    let retained = prev_id.and_then(|id| annotations.iter().position(|ann| &ann.id == id));
     let mut modal = Modal::annotations(
         "Annotations",
         items,
@@ -879,10 +819,15 @@ fn rebuild_annotations_modal(state: &AppState, current: Option<&Modal>) -> Modal
         ..
     } = &mut modal.content
     {
-        *selected = prev_selected.min(items.len().saturating_sub(1));
+        *selected = retained.unwrap_or_else(|| prev_selected.min(items.len().saturating_sub(1)));
         *source_focused = prev_source_focused;
-        *focused_preview = prev_focused_preview && !items.is_empty();
+        *focused_preview = prev_focused_preview && retained.is_some();
         *preview_scroll = prev_preview_scroll;
+    }
+    if state.annotation_source == AnnotationSource::Local {
+        if let Some(error) = &state.annotation_scope_error {
+            modal.annotations_set_error(error);
+        }
     }
     modal
 }
@@ -928,8 +873,7 @@ fn extract_diff_snippet(
 
 pub fn run_app(options: DiffOptions, backend: &dyn VcsBackend) -> io::Result<()> {
     let file_diffs = load_file_diffs(&options, backend);
-    let context = review_context_for_range(&options, backend);
-    run_app_internal(options, file_diffs, None, context, backend)
+    run_app_internal(options, file_diffs, None, backend)
 }
 
 pub fn run_app_stacked(
@@ -940,8 +884,7 @@ pub fn run_app_stacked(
     // Load the first commit's diff
     let first_commit = &commits[0];
     let file_diffs = load_single_commit_diffs(&first_commit.commit_id, &options.file, backend);
-    let review_context = review_context_for_commit(&first_commit.commit_id, backend);
-    run_app_internal(options, file_diffs, Some(commits), review_context, backend)
+    run_app_internal(options, file_diffs, Some(commits), backend)
 }
 
 /// Unified event source for the main loop: either a crossterm input event or
@@ -1084,31 +1027,135 @@ mod refresh_tests {
     use crate::vcs::JjBackend;
     use std::{fs, process::Command};
 
-    #[test]
-    fn refresh_follows_rewritten_change_and_updates_picker() {
+    fn test_repo() -> Option<tempfile::TempDir> {
         if !Command::new("jj")
             .arg("--version")
             .output()
             .is_ok_and(|out| out.status.success())
         {
-            return;
+            return None;
         }
         let dir = tempfile::tempdir().unwrap();
-        let jj = |args: &[&str]| {
-            let out = Command::new("jj")
-                .args(args)
-                .current_dir(dir.path())
-                .env("JJ_USER", "lens test")
-                .env("JJ_EMAIL", "lens@test")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        run_jj(
+            dir.path(),
+            &["--config", "git.colocate=false", "git", "init"],
+        );
+        Some(dir)
+    }
+
+    fn run_jj(dir: &std::path::Path, args: &[&str]) {
+        let out = Command::new("jj")
+            .args(args)
+            .current_dir(dir)
+            .env("JJ_USER", "lens test")
+            .env("JJ_EMAIL", "lens@test")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn local_annotations_follow_unmerged_ancestry_across_files() {
+        let Some(dir) = test_repo() else {
+            return;
         };
-        jj(&["--config", "git.colocate=false", "git", "init"]);
+        let jj = |args: &[&str]| run_jj(dir.path(), args);
+        jj(&["bookmark", "create", "main", "-r", "@"]);
+        jj(&["new", "-m", "parent"]);
+        fs::write(dir.path().join("a.rs"), "parent\n").unwrap();
+        jj(&["status"]);
+        let mut backend = JjBackend::new(dir.path()).unwrap();
+        backend.set_test_trunk("main");
+        let mut state = AppState::with_store(vec![], None, Box::new(InMemoryStore::new()));
+        let reload = |state: &mut AppState| {
+            backend.refresh().unwrap();
+            state.sync_jj_review(&backend);
+            state.reload(load_single_commit_diffs("@", &None, &backend), None);
+        };
+        reload(&mut state);
+        let origin = backend.get_change_id("@").unwrap();
+        let note = state
+            .add_annotation(
+                "a.rs".into(),
+                super::super::state::AnnotationTarget::File,
+                "Review this".into(),
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            state.annotations[0].change_id.as_deref(),
+            Some(origin.as_str())
+        );
+
+        jj(&["new", "-m", "child"]);
+        reload(&mut state);
+        assert!(state.file_diffs.is_empty());
+        let (locations, threads, snippets) = build_annotation_list(&state);
+        assert_eq!(locations, [AnnotationLocation::OutsideDiff]);
+        assert_eq!(threads[0].id, note);
+        assert!(snippets[0].is_empty());
+        let mut modal = rebuild_annotations_modal(&state, None);
+        assert!(modal.handle_input(KeyCode::Enter.into(), 30).is_none());
+        assert!(matches!(
+            modal.content,
+            ModalContent::Annotations {
+                focused_preview: true,
+                ..
+            }
+        ));
+        state.add_reply(&note, "reply".into());
+        state.set_annotation_resolved(&note, true);
+        fs::write(dir.path().join("b.rs"), "child\n").unwrap();
+        reload(&mut state);
+        assert!(state.annotations[0].resolved);
+        assert_eq!(state.annotations[0].comments.len(), 2);
+        let child = backend.get_change_id("@").unwrap();
+        let child_note = state
+            .add_annotation(
+                "b.rs".into(),
+                super::super::state::AnnotationTarget::File,
+                "Another note".into(),
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+
+        jj(&["new", "main", "-m", "sibling"]);
+        reload(&mut state);
+        assert!(state.annotations.is_empty());
+        jj(&["rebase", "-s", &origin, "-d", "@"]);
+        jj(&["edit", &child]);
+        reload(&mut state);
+        assert_eq!(state.annotations.len(), 2);
+        jj(&["bookmark", "set", "main", "-r", "@-"]);
+        reload(&mut state);
+        assert_eq!(state.annotations.len(), 1);
+        assert_eq!(state.annotations[0].id, child_note);
+        jj(&["bookmark", "set", "main", "--allow-backwards", "-r", "@--"]);
+        reload(&mut state);
+        assert_eq!(state.annotations.len(), 2);
+
+        state.init_stacked_mode(backend.get_commits_for_revset("@-").unwrap());
+        state.sync_jj_review(&backend);
+        state.reload_annotations();
+        assert_eq!(state.annotations.len(), 1);
+        assert_eq!(state.annotations[0].id, note);
+        state.clear_stacked_mode();
+        state.set_diff_reference(Some("main..@".into()));
+        state.sync_jj_review(&backend);
+        state.reload_annotations();
+        assert_eq!(state.annotations.len(), 2);
+    }
+
+    #[test]
+    fn refresh_follows_rewritten_change_and_updates_picker() {
+        let Some(dir) = test_repo() else {
+            return;
+        };
+        let jj = |args: &[&str]| run_jj(dir.path(), args);
         fs::write(dir.path().join("file.txt"), "before\n").unwrap();
         jj(&["describe", "-m", "before"]);
         let backend = JjBackend::new(dir.path()).unwrap();
@@ -1220,7 +1267,6 @@ fn apply_diff_reference(
     options.reference = Some(reference);
     options.revset = None;
     state.clear_stacked_mode();
-    state.set_review_context(review_context_for_range(options, backend));
     state.set_diff_reference(Some(raw));
     state.needs_reload = true;
     Ok(())
@@ -1250,18 +1296,10 @@ fn apply_revset_review(
     let first_commit = commits
         .first()
         .ok_or_else(|| format!("revset {raw:?} did not select any commits"))?;
-    let review_context =
-        review_context_for_commit(&first_commit.commit_id, backend).ok_or_else(|| {
-            format!(
-                "could not resolve jj change IDs for {}",
-                first_commit.short_id
-            )
-        })?;
     let file_diffs = load_single_commit_diffs(&first_commit.commit_id, &options.file, backend);
 
     state.clear_stacked_mode();
     state.init_stacked_mode(commits);
-    state.set_review_context(Some(review_context));
     state.set_diff_reference(Some(raw.to_string()));
     options.reference = None;
     options.revset = Some(raw.to_string());
@@ -1275,7 +1313,6 @@ fn run_app_internal(
     mut options: DiffOptions,
     file_diffs: Vec<super::types::FileDiff>,
     stacked_commits: Option<Vec<StackedCommitInfo>>,
-    review_context: Option<ReviewContext>,
     backend: &dyn VcsBackend,
 ) -> io::Result<()> {
     theme::init(options.theme.as_deref());
@@ -1309,7 +1346,6 @@ fn run_app_internal(
     if let Some(commits) = stacked_commits {
         state.init_stacked_mode(commits);
     }
-    state.set_review_context(review_context);
     state.sync_jj_review(backend);
     state.reload_annotations();
 
@@ -1357,11 +1393,6 @@ fn run_app_internal(
                 load_file_diffs(&options, backend)
             };
 
-            if options.reference.as_ref().is_some_and(|r| {
-                crate::commit_reference::split_endpoint_range(r.as_str()).is_some()
-            }) {
-                state.set_review_context(review_context_for_range(&options, backend));
-            }
             let was_github = state.annotation_source == AnnotationSource::Github;
             if state.sync_jj_review(backend) {
                 if active_modal.as_ref().is_some_and(|modal| {
@@ -1380,6 +1411,17 @@ fn run_app_internal(
             // Pass changed files to reload so it can unmark them from viewed
             let changed_files = pending_changed_files.take();
             state.reload(file_diffs, changed_files.as_ref());
+            if matches!(
+                active_modal.as_ref().map(|m| &m.content),
+                Some(ModalContent::Annotations {
+                    reply_editor: None,
+                    export_input: None,
+                    pending_delete: None,
+                    ..
+                })
+            ) {
+                active_modal = Some(rebuild_annotations_modal(&state, active_modal.as_ref()));
+            }
         }
 
         let sidebar_height = file_sidebar_height(&state, terminal.size()?.height);
@@ -1400,6 +1442,9 @@ fn run_app_internal(
                     );
                 }
 
+                if let Some(ref editor) = annotation_editor {
+                    editor.render(frame);
+                }
                 if let Some(ref mut modal) = active_modal {
                     modal.render(frame);
                 }
@@ -3235,6 +3280,7 @@ fn run_app_internal(
                             if state.show_annotations
                                 && state.github_threads_match_diff()
                                 && state.annotation_select.is_none()
+                                && !state.file_diffs.is_empty()
                                 && !state.annotations.is_empty()
                             {
                                 let anchor = current_anchor_line(&mut state);
@@ -3250,6 +3296,12 @@ fn run_app_internal(
                                     );
                                 }
                             }
+                        }
+                        KeyCode::Char('i') if !state.can_annotate_review() => {
+                            active_modal = Some(Modal::info(
+                                "Annotations",
+                                state.annotation_scope_error.clone().unwrap_or_else(|| "Select a jj change outside trunk() to add a local annotation.".to_string()),
+                            ));
                         }
                         KeyCode::Char('i') => {
                             if !state.file_diffs.is_empty() {
@@ -3352,14 +3404,7 @@ fn run_app_internal(
                             // Open annotations menu. Always open even when
                             // the list is empty so the user can reach the
                             // source picker to switch to GitHub.
-                            let (items, annotations, snippets) = build_annotation_list(&state);
-                            active_modal = Some(Modal::annotations(
-                                "Annotations",
-                                items,
-                                annotations,
-                                snippets,
-                                source_label(&state),
-                            ));
+                            active_modal = Some(rebuild_annotations_modal(&state, None));
                         }
                         KeyCode::Char('P') => {
                             // Defer the (blocking) PR fetch by one frame so
@@ -3470,6 +3515,17 @@ fn run_app_internal(
                         }
                         KeyCode::Char('e') => {
                             if !state.file_diffs.is_empty() {
+                                let change =
+                                    state.is_jj && key.modifiers.contains(KeyModifiers::CONTROL);
+                                let mut editor =
+                                    match super::editor::command(&mut state, backend, change) {
+                                        Ok(command) => command,
+                                        Err(error) => {
+                                            active_modal =
+                                                Some(Modal::info("Cannot edit file", error));
+                                            continue;
+                                        }
+                                    };
                                 // Stop the background input reader so it
                                 // doesn't fight the child editor for stdin.
                                 input_running.store(false, Ordering::Relaxed);
@@ -3479,38 +3535,7 @@ fn run_app_internal(
                                 io::stdout().execute(LeaveAlternateScreen)?;
                                 disable_raw_mode()?;
 
-                                let editor =
-                                    std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
-                                let filename =
-                                    state.file_diffs[state.current_file].filename.clone();
-
-                                let line_arg = if let Some(hunk_idx) = state.focused_hunk {
-                                    state.ensure_cache();
-                                    let side_by_side = state.side_by_side_ref();
-                                    let hunks = state.hunks_ref();
-                                    if let Some(&hunk_start) = hunks.get(hunk_idx) {
-                                        side_by_side.get(hunk_start).and_then(|dl| {
-                                            dl.new_line
-                                                .as_ref()
-                                                .map(|(n, _)| *n)
-                                                .or(dl.old_line.as_ref().map(|(n, _)| *n))
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-
-                                let status = if let Some(line) = line_arg {
-                                    std::process::Command::new(&editor)
-                                        .arg(format!("+{}", line))
-                                        .arg(filename)
-                                        .status()
-                                } else {
-                                    std::process::Command::new(&editor).arg(filename).status()
-                                };
-                                let _ = status;
+                                let result = editor.status();
 
                                 enable_raw_mode()?;
                                 io::stdout().execute(EnterAlternateScreen)?;
@@ -3521,6 +3546,26 @@ fn run_app_internal(
                                 let (r, h) = spawn_input_thread(app_tx.clone());
                                 input_running = r;
                                 input_handle = h;
+                                match result {
+                                    Ok(status) if status.success() => {
+                                        state.clear_selection();
+                                        if let Err(error) = refresh_review(&mut state, backend) {
+                                            active_modal =
+                                                Some(Modal::info("Refresh failed", error));
+                                        }
+                                    }
+                                    Ok(status) => {
+                                        let action = if change { "jj diffedit" } else { "Editor" };
+                                        active_modal = Some(Modal::info(
+                                            "Edit failed",
+                                            format!("{action} exited with {status}."),
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        active_modal =
+                                            Some(Modal::info("Edit failed", error.to_string()))
+                                    }
+                                }
                             }
                         }
                         KeyCode::Char('g') => {
@@ -3629,7 +3674,11 @@ fn run_app_internal(
                                             },
                                             KeyBind {
                                                 key: "e",
-                                                description: "Edit file (at hunk line if focused)",
+                                                description: "Edit working-copy file at selected line",
+                                            },
+                                            KeyBind {
+                                                key: "ctrl+e",
+                                                description: "Edit file in reviewed jj change",
                                             },
                                             KeyBind {
                                                 key: "ctrl+l / ctrl+h",

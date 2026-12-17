@@ -6,7 +6,7 @@ use rusqlite::{params, params_from_iter, Connection};
 use super::super::types::DiffPanelFocus;
 use super::{
     is_local_origin, Annotation, AnnotationError, AnnotationId, AnnotationStore, AnnotationTarget,
-    Author, Capabilities, Comment, NewAnnotation, NewReply, ReviewContext,
+    Author, Capabilities, Comment, NewAnnotation, NewReply,
 };
 
 /// Identifier the trait reports for this store. It's deliberately *not* the
@@ -14,11 +14,9 @@ use super::{
 /// "ui", "cli", or "agent" depending on where they were created.
 const STORE_ID: &str = "local";
 
-/// Bump when the on-disk schema changes. A DB stamped with a different
-/// version triggers a hard error in `open` — see the version check there.
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
-const SCHEMA_V3: &str = "
+const SCHEMA_V4: &str = "
 CREATE TABLE IF NOT EXISTS annotations (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     filename    TEXT    NOT NULL,
@@ -27,19 +25,13 @@ CREATE TABLE IF NOT EXISTS annotations (
     start_line  INTEGER,
     end_line    INTEGER,
     resolved    INTEGER NOT NULL DEFAULT 0,
-    old_change_id  TEXT,
-    new_change_id  TEXT,
+    change_id   TEXT,
     CHECK (
         (target_kind = 'file'       AND panel IS NULL     AND start_line IS NULL AND end_line IS NULL) OR
         (target_kind = 'line_range' AND panel IS NOT NULL AND start_line IS NOT NULL AND end_line IS NOT NULL)
-    ),
-    CHECK (
-        (old_change_id IS NULL AND new_change_id IS NULL) OR
-        (old_change_id IS NOT NULL AND new_change_id IS NOT NULL)
     )
 );
 CREATE INDEX IF NOT EXISTS idx_annotations_filename ON annotations(filename);
-CREATE INDEX IF NOT EXISTS idx_annotations_review_context ON annotations(old_change_id, new_change_id);
 
 CREATE TABLE IF NOT EXISTS comments (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,116 +54,86 @@ impl SqliteStore {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(backend_err)?;
 
-        let db_version: u32 = conn
+        // Serialize upgrades with other Lens processes, including annotation watch.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(backend_err)?;
+        let version: u32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(backend_err)?;
-
-        match db_version {
-            0 => {
-                conn.execute_batch(SCHEMA_V3).map_err(backend_err)?;
-                conn.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])
-                    .map_err(backend_err)?;
-            }
-            1 => migrate_v1_to_v3(&mut conn)?,
-            2 => migrate_v2_to_v3(&mut conn)?,
-            v if v == SCHEMA_VERSION => {
-                conn.execute_batch(SCHEMA_V3).map_err(backend_err)?;
-            }
-            other => {
-                return Err(AnnotationError::Backend(format!(
-                    "lens.db schema version mismatch at {}: db reports v{}, this build expects v{}. \
-                     Refusing to continue to avoid data corruption.",
-                    db_path.display(),
-                    other,
-                    SCHEMA_VERSION,
-                )));
-            }
+        match version {
+            0 => tx.execute_batch(SCHEMA_V4).map_err(backend_err)?,
+            1..=3 => migrate_threads(&tx, version).map_err(backend_err)?,
+            SCHEMA_VERSION => (),
+            other => return Err(AnnotationError::Backend(format!(
+                "lens.db schema version mismatch at {}: db reports v{}, this build expects v{}. Refusing to continue to avoid data corruption.",
+                db_path.display(), other, SCHEMA_VERSION,
+            ))),
         }
-
+        if version != SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(backend_err)?;
+        }
+        tx.commit().map_err(backend_err)?;
         Ok(Self { conn })
     }
 }
 
-/// In v1 the schema kept content/author/created_at on the `annotations` row.
-/// v2 moves comment data into a separate table so threads can grow replies
-/// and so each comment can record its own origin (ui/cli/agent). v3 adds an
-/// optional immutable parent/change-id pair for historical jj reviews.
-fn migrate_v1_to_v3(conn: &mut Connection) -> Result<(), AnnotationError> {
-    let tx = conn.transaction().map_err(backend_err)?;
-
+/// Only v3 recorded a jj origin. Earlier notes stay unscoped.
+fn migrate_threads(tx: &rusqlite::Transaction<'_>, version: u32) -> rusqlite::Result<()> {
+    // Move both tables together so foreign keys stay enabled throughout.
     tx.execute_batch(
         "
         DROP INDEX IF EXISTS idx_annotations_filename;
-        ALTER TABLE annotations RENAME TO annotations_v1;
-
-        CREATE TABLE annotations (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename    TEXT    NOT NULL,
-            target_kind TEXT    NOT NULL CHECK (target_kind IN ('file', 'line_range')),
-            panel       TEXT             CHECK (panel IS NULL OR panel IN ('old', 'new')),
-            start_line  INTEGER,
-            end_line    INTEGER,
-            resolved    INTEGER NOT NULL DEFAULT 0,
-            old_change_id  TEXT,
-            new_change_id  TEXT,
-            CHECK (
-                (target_kind = 'file'       AND panel IS NULL     AND start_line IS NULL AND end_line IS NULL) OR
-                (target_kind = 'line_range' AND panel IS NOT NULL AND start_line IS NOT NULL AND end_line IS NOT NULL)
-            ),
-            CHECK (
-                (old_change_id IS NULL AND new_change_id IS NULL) OR
-                (old_change_id IS NOT NULL AND new_change_id IS NOT NULL)
-            )
-        );
-        CREATE INDEX idx_annotations_filename ON annotations(filename);
-        CREATE INDEX idx_annotations_review_context ON annotations(old_change_id, new_change_id);
-
-        CREATE TABLE comments (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            annotation_id INTEGER NOT NULL REFERENCES annotations(id) ON DELETE CASCADE,
-            content       TEXT    NOT NULL,
-            author        TEXT    NOT NULL,
-            origin        TEXT    NOT NULL,
-            created_at    INTEGER NOT NULL
-        );
-        CREATE INDEX idx_comments_annotation_id ON comments(annotation_id);
-
-        INSERT INTO annotations (id, filename, target_kind, panel, start_line, end_line, resolved, old_change_id, new_change_id)
-        SELECT id, filename, target_kind, panel, start_line, end_line, resolved, NULL, NULL
-        FROM annotations_v1;
-
-        INSERT INTO comments (annotation_id, content, author, origin, created_at)
-        SELECT id, content, author, 'ui', created_at
-        FROM annotations_v1;
-
-        DROP TABLE annotations_v1;
+        ALTER TABLE annotations RENAME TO old_annotations;
+    ",
+    )?;
+    if version >= 2 {
+        tx.execute_batch(
+            "
+            DROP INDEX IF EXISTS idx_comments_annotation_id;
+            ALTER TABLE comments RENAME TO old_comments;
         ",
-    )
-    .map_err(backend_err)?;
-
-    tx.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])
-        .map_err(backend_err)?;
-    tx.commit().map_err(backend_err)?;
-    Ok(())
-}
-
-/// v2 already has threaded comments; v3 only adds the optional immutable
-/// jj change-ID review context. Existing annotations remain live/legacy
-/// (`NULL, NULL`).
-fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), AnnotationError> {
-    let tx = conn.transaction().map_err(backend_err)?;
+        )?;
+    }
+    tx.execute_batch(SCHEMA_V4)?;
+    let origin = if version == 3 {
+        "new_change_id"
+    } else {
+        "NULL"
+    };
+    tx.execute_batch(&format!("
+        INSERT INTO annotations (id, filename, target_kind, panel, start_line, end_line, resolved, change_id)
+        SELECT id, filename, target_kind, panel, start_line, end_line, resolved, {origin}
+        FROM old_annotations;
+    "))?;
+    if version == 1 {
+        tx.execute_batch(
+            "
+            INSERT INTO comments (annotation_id, content, author, origin, created_at)
+            SELECT id, content, author, 'ui', created_at FROM old_annotations;
+        ",
+        )?;
+    } else {
+        tx.execute_batch(
+            "
+            INSERT INTO comments (id, annotation_id, content, author, origin, created_at)
+            SELECT id, annotation_id, content, author, origin, created_at FROM old_comments;
+        ",
+        )?;
+    }
+    // Keep AUTOINCREMENT high-water marks even if the last thread was deleted.
     tx.execute_batch(
         "
-        ALTER TABLE annotations ADD COLUMN old_change_id TEXT;
-        ALTER TABLE annotations ADD COLUMN new_change_id TEXT;
-        CREATE INDEX IF NOT EXISTS idx_annotations_review_context
-            ON annotations(old_change_id, new_change_id);
-        ",
-    )
-    .map_err(backend_err)?;
-    tx.execute(&format!("PRAGMA user_version = {}", SCHEMA_VERSION), [])
-        .map_err(backend_err)?;
-    tx.commit().map_err(backend_err)
+        UPDATE sqlite_sequence AS current SET seq = max(seq, coalesce(
+            (SELECT seq FROM sqlite_sequence WHERE name = 'old_' || current.name), 0))
+        WHERE name IN ('annotations', 'comments');
+    ",
+    )?;
+    if version >= 2 {
+        tx.execute_batch("DROP TABLE old_comments;")?;
+    }
+    tx.execute_batch("DROP TABLE old_annotations;")
 }
 
 impl AnnotationStore for SqliteStore {
@@ -187,7 +149,7 @@ impl AnnotationStore for SqliteStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, filename, target_kind, panel, start_line, end_line, resolved, old_change_id, new_change_id \
+                "SELECT id, filename, target_kind, panel, start_line, end_line, resolved, change_id \
                  FROM annotations ORDER BY id",
             )
             .map_err(backend_err)?;
@@ -208,7 +170,7 @@ impl AnnotationStore for SqliteStore {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, filename, target_kind, panel, start_line, end_line, resolved, old_change_id, new_change_id \
+            "SELECT id, filename, target_kind, panel, start_line, end_line, resolved, change_id \
              FROM annotations WHERE filename IN ({}) ORDER BY id",
             placeholders
         );
@@ -241,22 +203,15 @@ impl AnnotationStore for SqliteStore {
         let tx = self.conn.transaction().map_err(backend_err)?;
 
         tx.execute(
-            "INSERT INTO annotations (filename, target_kind, panel, start_line, end_line, resolved, old_change_id, new_change_id) \
-             VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            "INSERT INTO annotations (filename, target_kind, panel, start_line, end_line, resolved, change_id) \
+             VALUES (?, ?, ?, ?, ?, 0, ?)",
             params![
                 draft.filename,
                 target_kind,
                 panel,
                 start_line,
                 end_line,
-                draft
-                    .review_context
-                    .as_ref()
-                    .map(|context| &context.old_change_id),
-                draft
-                    .review_context
-                    .as_ref()
-                    .map(|context| &context.new_change_id),
+                draft.change_id,
             ],
         )
         .map_err(backend_err)?;
@@ -293,7 +248,7 @@ impl AnnotationStore for SqliteStore {
             id,
             filename: draft.filename,
             target: draft.target,
-            review_context: draft.review_context,
+            change_id: draft.change_id,
             comments: vec![root],
             resolved: false,
         })
@@ -400,7 +355,7 @@ struct AnnotationMeta {
     filename: String,
     target: AnnotationTarget,
     resolved: bool,
-    review_context: Option<ReviewContext>,
+    change_id: Option<String>,
 }
 
 fn row_to_meta(row: &rusqlite::Row) -> rusqlite::Result<AnnotationMeta> {
@@ -411,9 +366,6 @@ fn row_to_meta(row: &rusqlite::Row) -> rusqlite::Result<AnnotationMeta> {
     let start_line: Option<i64> = row.get(4)?;
     let end_line: Option<i64> = row.get(5)?;
     let resolved: i64 = row.get(6)?;
-    let old_change_id: Option<String> = row.get(7)?;
-    let new_change_id: Option<String> = row.get(8)?;
-
     let target = match target_kind.as_str() {
         "file" => AnnotationTarget::File,
         "line_range" => AnnotationTarget::LineRange {
@@ -438,20 +390,7 @@ fn row_to_meta(row: &rusqlite::Row) -> rusqlite::Result<AnnotationMeta> {
         filename,
         target,
         resolved: resolved != 0,
-        review_context: match (old_change_id, new_change_id) {
-            (Some(old_change_id), Some(new_change_id)) => Some(ReviewContext {
-                old_change_id,
-                new_change_id,
-            }),
-            (None, None) => None,
-            _ => {
-                return Err(rusqlite::Error::FromSqlConversionFailure(
-                    7,
-                    rusqlite::types::Type::Text,
-                    "annotation review context is incomplete".into(),
-                ));
-            }
-        },
+        change_id: row.get(7)?,
     })
 }
 
@@ -519,7 +458,7 @@ fn load_with_comments(
             },
             filename: meta.filename,
             target: meta.target,
-            review_context: meta.review_context,
+            change_id: meta.change_id,
             comments,
             resolved: meta.resolved,
         });
@@ -533,7 +472,7 @@ fn get_annotation(
 ) -> Result<Annotation, AnnotationError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, filename, target_kind, panel, start_line, end_line, resolved, old_change_id, new_change_id \
+            "SELECT id, filename, target_kind, panel, start_line, end_line, resolved, change_id \
              FROM annotations WHERE id = ?",
         )
         .map_err(backend_err)?;
@@ -599,7 +538,7 @@ mod tests {
         NewAnnotation {
             filename: filename.to_string(),
             target: AnnotationTarget::File,
-            review_context: None,
+            change_id: None,
             content: content.to_string(),
             origin: origin.to_string(),
             created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
@@ -614,7 +553,7 @@ mod tests {
                 start_line: 10,
                 end_line: 12,
             },
-            review_context: None,
+            change_id: None,
             content: content.to_string(),
             origin: origin.to_string(),
             created_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
@@ -812,33 +751,15 @@ mod tests {
     }
 
     #[test]
-    fn historical_review_context_is_persisted_and_scoped() {
+    fn persists_change_id() {
         let (_dir, mut store) = open_temp();
-        let context = ReviewContext {
-            old_change_id: "parent-change-id".to_string(),
-            new_change_id: "change-id".to_string(),
-        };
-        let mut historical = draft_file("a.rs", "historical", "ui");
-        historical.review_context = Some(context.clone());
-
-        store.create(draft_file("a.rs", "live", "ui")).unwrap();
-        store.create(historical).unwrap();
-
-        let historical_annotations = store
-            .list_for_files_in_context(&["a.rs".to_string()], Some(&context))
-            .unwrap();
-        assert_eq!(historical_annotations.len(), 1);
-        assert_eq!(historical_annotations[0].root().content, "historical");
+        let mut draft = draft_file("a.rs", "historical", "ui");
+        draft.change_id = Some("change-id".into());
+        store.create(draft).unwrap();
         assert_eq!(
-            historical_annotations[0].review_context.as_ref(),
-            Some(&context)
+            store.list().unwrap()[0].change_id.as_deref(),
+            Some("change-id")
         );
-
-        let live_annotations = store
-            .list_for_files_in_context(&["a.rs".to_string()], None)
-            .unwrap();
-        assert_eq!(live_annotations.len(), 1);
-        assert_eq!(live_annotations[0].root().content, "live");
     }
 
     #[test]
@@ -871,9 +792,9 @@ mod tests {
     }
 
     /// Simulates an existing v1 DB by writing the v1 schema + a row directly,
-    /// then opens with the v3 code path and asserts the migration ran cleanly.
+    /// then opens with the v4 code path and asserts the migration ran cleanly.
     #[test]
-    fn migrates_v1_database_to_v3() {
+    fn migrates_v1_database_to_v4() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("lens.db");
         {
@@ -908,11 +829,11 @@ mod tests {
         assert_eq!(all[0].root().content, "pre-migration");
         assert_eq!(all[0].root().origin, "ui");
         assert_eq!(all[0].id.origin, "ui");
-        assert!(all[0].review_context.is_none());
+        assert!(all[0].change_id.is_none());
     }
 
     #[test]
-    fn migrates_v2_database_to_v3() {
+    fn migrates_v2_database_to_v4() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("lens.db");
         {
@@ -950,6 +871,61 @@ mod tests {
         let all = store.list().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].root().content, "from v2");
-        assert!(all[0].review_context.is_none());
+        assert!(all[0].change_id.is_none());
+    }
+
+    #[test]
+    fn migrates_v3_origins_and_replies_without_reusing_ids() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("lens.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "
+            CREATE TABLE annotations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT, target_kind TEXT,
+                panel TEXT, start_line INTEGER, end_line INTEGER, resolved INTEGER,
+                old_change_id TEXT, new_change_id TEXT,
+                CHECK ((old_change_id IS NULL) = (new_change_id IS NULL))
+            );
+            CREATE INDEX idx_annotations_filename ON annotations(filename);
+            CREATE TABLE comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                annotation_id INTEGER REFERENCES annotations(id) ON DELETE CASCADE,
+                content TEXT, author TEXT, origin TEXT, created_at INTEGER
+            );
+            CREATE INDEX idx_comments_annotation_id ON comments(annotation_id);
+            INSERT INTO annotations VALUES
+                (5, 'a.rs', 'line_range', 'new', 2, 3, 1, 'parent', 'tip'),
+                (7, 'b.rs', 'file', NULL, NULL, NULL, 0, NULL, NULL);
+            INSERT INTO comments VALUES
+                (11, 5, 'note', 'you', 'ui', 1),
+                (12, 5, 'reply', 'agent', 'agent', 2),
+                (13, 7, 'unscoped', 'you', 'ui', 3);
+            UPDATE sqlite_sequence SET seq = 20 WHERE name = 'annotations';
+            PRAGMA user_version = 3;
+        ",
+            )
+            .unwrap();
+        drop(SqliteStore::open(&path).unwrap());
+        let mut store = SqliteStore::open(&path).unwrap();
+        let all = store.list().unwrap();
+        assert_eq!(all.len(), 2);
+        let note = all.iter().find(|a| a.id.native == "5").unwrap();
+        assert_eq!(note.change_id.as_deref(), Some("tip"));
+        assert!(note.resolved);
+        assert_eq!(note.comments[1].content, "reply");
+        assert_eq!(note.comments[1].native_id.as_deref(), Some("12"));
+        assert!(all
+            .iter()
+            .any(|a| a.id.native == "7" && a.change_id.is_none()));
+        assert_eq!(
+            store
+                .create(draft_file("new.rs", "new", "ui"))
+                .unwrap()
+                .id
+                .native,
+            "21"
+        );
     }
 }

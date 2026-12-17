@@ -149,14 +149,9 @@ pub struct AnnotationNewArgs {
     /// Which side of the diff the line refers to.
     #[arg(long, value_enum, default_value_t = PanelArg::New)]
     pub panel: PanelArg,
-    /// Parent change ID for a historical jj review annotation. Requires
-    /// `--new-change-id`; omit both for the normal live working-copy view.
-    #[arg(long, requires = "new_change_id")]
-    pub old_change_id: Option<String>,
-    /// Reviewed change ID for a historical jj annotation. Requires
-    /// `--old-change-id`.
-    #[arg(long, requires = "old_change_id")]
-    pub new_change_id: Option<String>,
+    /// Attach to this jj change ID or unique prefix. Defaults to @ in jj.
+    #[arg(long)]
+    pub change_id: Option<String>,
     /// Source tag recorded on the annotation. Defaults to "agent" since this
     /// CLI is meant for programmatic callers; override with --source cli when
     /// invoking manually.
@@ -287,32 +282,28 @@ mod tests {
                 assert_eq!(args.line, Some(10));
                 assert_eq!(args.content, "looks off");
                 assert_eq!(args.source, "agent");
-                assert!(args.old_change_id.is_none());
-                assert!(args.new_change_id.is_none());
+                assert!(args.change_id.is_none());
             }
             other => panic!("expected annotation new, got {:?}", other),
         }
     }
 
     #[test]
-    fn test_annotation_new_parses_review_context() {
+    fn test_annotation_new_parses_change_id() {
         let cli = Cli::try_parse_from([
             "lens",
             "annotation",
             "new",
             "--file",
             "src/lib.rs",
-            "--old-change-id",
-            "parent",
-            "--new-change-id",
+            "--change-id",
             "commit",
             "looks off",
         ])
         .unwrap();
         match cli.command {
             Some(Command::Annotation(AnnotationCommand::New(args))) => {
-                assert_eq!(args.old_change_id.as_deref(), Some("parent"));
-                assert_eq!(args.new_change_id.as_deref(), Some("commit"));
+                assert_eq!(args.change_id.as_deref(), Some("commit"));
             }
             other => panic!("expected annotation new, got {:?}", other),
         }
